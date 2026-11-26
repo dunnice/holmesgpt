@@ -918,6 +918,15 @@ class LLMModelRegistry:
         return self._robusta_ai_disabled
 
     def _init_models(self):
+        injected_models = getattr(self.config, "_injected_models", None)
+        if isinstance(injected_models, dict):
+            self._llms = {
+                name: ModelEntry.model_validate(params)
+                for name, params in injected_models.items()
+            }
+            self._register_pricing_for_loaded_models()
+            return
+
         # Precedence for the model list file:
         # 1. MODEL_LIST_FILE_LOCATION (env var, or its server default when the
         #    file exists -- covers Helm deployments mounting /etc/holmes/...)

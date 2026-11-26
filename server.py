@@ -9,6 +9,7 @@ if add_custom_certificate(ADDITIONAL_CERTIFICATE):
 
 # DO NOT ADD ANY IMPORTS OR CODE ABOVE THIS LINE
 # IMPORTING ABOVE MIGHT INITIALIZE AN HTTPS CLIENT THAT DOESN'T TRUST THE CUSTOM CERTIFICATE
+import hmac
 import json
 import logging
 import ssl
@@ -88,6 +89,7 @@ from holmes.utils.log import (
     build_json_formatter,
 )
 from holmes.admin.admin_api import init_admin_app
+from holmes.admin.remote_config import AdminConfigClient, is_admin_service_config_source
 from holmes.checks.checks_api import init_checks_app
 from holmes.core.tools_utils.filesystem_result_storage import tool_result_storage
 from holmes.core.tools_utils.frontend_tools import (
@@ -442,13 +444,49 @@ def stop_conversation_runtime():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
-    # stop() blocks on Supabase writes and thread joins; keep it off the event loop.
-    await run_in_threadpool(stop_conversation_runtime)
+    admin_config_client: Optional[AdminConfigClient] = None
+    if is_admin_service_config_source():
+        admin_config_client = AdminConfigClient()
+        await run_in_threadpool(admin_config_client.fetch_and_apply_once, config, dal)
+        admin_config_client.start_background_sync(config, dal)
+    try:
+        yield
+    finally:
+        if admin_config_client is not None:
+            await run_in_threadpool(admin_config_client.stop)
+        # stop() blocks on Supabase writes and thread joins; keep it off the event loop.
+        await run_in_threadpool(stop_conversation_runtime)
 
 
 app = FastAPI(lifespan=lifespan)
 _SERVER_START_TIME = time.time()
+
+_INTERNAL_GATEWAY_EXEMPT_PATHS = frozenset({"/healthz", "/readyz"})
+
+
+@app.middleware("http")
+async def internal_gateway_token_auth(request: Request, call_next):
+    """Require X-VAIOps-Internal-Token when INTERNAL_GATEWAY_TOKEN is configured."""
+    expected_token = os.environ.get("INTERNAL_GATEWAY_TOKEN", "").strip()
+    if not expected_token:
+        return await call_next(request)
+
+    raw_path = request.scope.get("path", "")
+    if raw_path in _INTERNAL_GATEWAY_EXEMPT_PATHS or request.method == "OPTIONS":
+        return await call_next(request)
+
+    provided_token = request.headers.get("X-VAIOps-Internal-Token", "")
+    if not provided_token or not hmac.compare_digest(provided_token, expected_token):
+        logging.warning(
+            "Rejected unauthorized internal gateway request: %s %s",
+            request.method,
+            raw_path,
+        )
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Invalid or missing X-VAIOps-Internal-Token"},
+        )
+    return await call_next(request)
 
 HOLMES_API_KEY = os.environ.get("HOLMES_API_KEY", "").strip()
 
@@ -496,10 +534,15 @@ if LOG_PERFORMANCE:
 
 
 init_checks_app(app, config)
-if os.environ.get("ENABLE_ADMIN_API", "false").lower() == "true":
+if (
+    os.environ.get("ENABLE_ADMIN_API", "false").lower() == "true"
+    or is_admin_service_config_source()
+):
     init_admin_app(app, config, dal)
 else:
-    logging.info("Admin API is disabled (set ENABLE_ADMIN_API=true to enable)")
+    logging.info(
+        "Admin API is disabled (set ENABLE_ADMIN_API=true or HOLMES_CONFIG_SOURCE=admin_service to enable)"
+    )
 
 
 @app.post("/api/oauth/callback")
@@ -984,8 +1027,29 @@ def health_check():
 @app.get("/readyz")
 def readiness_check():
     try:
+        if is_admin_service_config_source():
+            if not config.initial_injection_complete:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Initial config injection not complete",
+                )
+            models_list = config.get_models_list()
+            if not models_list:
+                raise HTTPException(status_code=503, detail="No models ready")
+            return {
+                "status": "ready",
+                "config_version": config.injected_config_version,
+                "models": models_list,
+            }
+
         models_list = config.get_models_list()
-        return {"status": "ready", "models": models_list}
+        return {
+            "status": "ready",
+            "config_version": config.injected_config_version,
+            "models": models_list,
+        }
+    except HTTPException:
+        raise
     except Exception as e:
         logging.error(f"Readiness check failed: {e}", exc_info=True)
         raise HTTPException(status_code=503, detail="Service not ready")

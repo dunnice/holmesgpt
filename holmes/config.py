@@ -1,3 +1,4 @@
+import copy
 import logging
 import os
 import os.path
@@ -36,6 +37,7 @@ from holmes.plugins.skills.skill_loader import (
 
 # Source plugin imports moved to their respective create methods to speed up startup
 if TYPE_CHECKING:
+    from holmes.admin.remote_config import RuntimeConfigBundle
     from holmes.core.tool_calling_llm import ToolCallingLLM
     from holmes.plugins.destinations.slack import SlackDestination
     from holmes.plugins.sources.github import GitHubSource
@@ -177,12 +179,37 @@ class Config(RobustaBaseConfig):
     _llm_model_registry: Optional[LLMModelRegistry] = PrivateAttr(None)
     _dal: Optional[SupabaseDal] = PrivateAttr(None)
     _config_file_path: Optional[Path] = PrivateAttr(None)
+    _injected_models: Optional[dict[str, dict[str, Any]]] = PrivateAttr(None)
+    _config_version: str = PrivateAttr("static")
+    _initial_injection_complete: bool = PrivateAttr(False)
+    _last_injected_toolsets_status: List[dict[str, Any]] = PrivateAttr(
+        default_factory=list
+    )
+    _inject_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
 
     @property
     def cached_tool_executor(self) -> Optional[ToolExecutor]:
         """Thread-safe read access to the cached executor."""
         with self._executor_lock:
             return self._cached_tool_executor
+
+    @property
+    def injected_config_version(self) -> str:
+        """Thread-safe read access to the active injected config version."""
+        with self._executor_lock:
+            return self._config_version
+
+    @property
+    def initial_injection_complete(self) -> bool:
+        """Thread-safe read access indicating whether initial injection succeeded."""
+        with self._executor_lock:
+            return self._initial_injection_complete
+
+    @property
+    def injected_toolsets_status(self) -> List[dict[str, Any]]:
+        """Thread-safe read access to the toolset status snapshot from the last injection."""
+        with self._executor_lock:
+            return copy.deepcopy(self._last_injected_toolsets_status)
 
     @property
     def toolset_manager(self) -> ToolsetManager:
@@ -697,6 +724,149 @@ class Config(RobustaBaseConfig):
         else:
             logging.info("Model config + registry reloaded: %d models", model_count)
         return {"models_loaded": model_count}
+
+    def apply_injected_bundle(
+        self,
+        bundle: "RuntimeConfigBundle",
+        dal: Optional["SupabaseDal"] = None,
+    ) -> dict[str, Any]:
+        """Validate, build, and atomically swap runtime config from an injected bundle.
+
+        All validation, sanitization, toolset prerequisite checks, and registry
+        construction happen before mutating any live state. If anything fails,
+        the existing healthy in-memory configuration remains completely untouched.
+        No credentials or configuration files are written to disk.
+        """
+        from pydantic import ValidationError
+
+        from holmes.admin.remote_config import (
+            RuntimeConfigBundle,
+            format_safe_validation_error,
+            sanitize_injected_toolsets,
+        )
+        from holmes.core.llm import ModelEntry
+
+        with self._inject_lock:
+            if not isinstance(bundle, RuntimeConfigBundle):
+                bundle = RuntimeConfigBundle.model_validate(bundle)
+
+            if not isinstance(bundle.models, dict):
+                raise ValueError("bundle.models must be a mapping")
+
+            validated_models_dict: dict[str, dict[str, Any]] = {}
+            is_default_candidate: Optional[str] = None
+            for model_key, model_params in bundle.models.items():
+                if not isinstance(model_key, str) or not model_key.strip():
+                    raise ValueError("Model key must be a non-empty string")
+                if not isinstance(model_params, dict):
+                    raise ValueError(
+                        f"Invalid model entry for '{model_key}': expected a mapping"
+                    )
+                try:
+                    ModelEntry.model_validate(model_params)
+                except ValidationError as exc:
+                    raise ValueError(
+                        f"Invalid model entry for '{model_key}': "
+                        f"{format_safe_validation_error(exc)}"
+                    ) from exc
+
+                entry_copy = copy.deepcopy(model_params)
+                if entry_copy.get("is_default") is True and is_default_candidate is None:
+                    is_default_candidate = model_key
+                # Strip control-plane metadata so it is not forwarded as an LLM kwarg.
+                entry_copy.pop("is_default", None)
+                validated_models_dict[model_key] = entry_copy
+
+            new_default_model: Optional[str] = None
+            if bundle.default_model and bundle.default_model in validated_models_dict:
+                new_default_model = bundle.default_model
+            elif is_default_candidate is not None:
+                new_default_model = is_default_candidate
+            elif validated_models_dict:
+                new_default_model = next(iter(validated_models_dict))
+
+            effective_toolsets, effective_mcp, effective_disabled = (
+                sanitize_injected_toolsets(
+                    bundle.toolsets,
+                    bundle.mcp_servers,
+                    bundle.disabled_toolsets,
+                )
+            )
+
+            target_dal = dal if dal is not None else self.dal
+
+            # Do not pass config_file_path so static files cannot override injected config.
+            new_manager = ToolsetManager(
+                toolsets=copy.deepcopy(effective_toolsets),
+                mcp_servers=copy.deepcopy(effective_mcp),
+                custom_skill_paths=self.all_skill_paths,
+            )
+            prepared_toolsets = new_manager.prepare_toolsets(
+                dal=target_dal,
+                toolset_tag_filter=SERVER_TOOLSET_TAGS,
+                enable_all_toolsets_possible=False,
+                prerequisite_cache=PrerequisiteCacheMode.DISABLED,
+            )
+            new_executor = ToolExecutor(prepared_toolsets)
+
+            class _InjectedRegistryConfigProxy:
+                def __init__(
+                    self,
+                    model: Optional[str],
+                    injected_models: dict[str, dict[str, Any]],
+                    cluster_name: Optional[str],
+                ) -> None:
+                    self.model = model
+                    self._injected_models = injected_models
+                    self.should_try_robusta_ai = False
+                    self.cluster_name = cluster_name
+
+            registry_proxy = _InjectedRegistryConfigProxy(
+                model=new_default_model,
+                injected_models=validated_models_dict,
+                cluster_name=self.cluster_name,
+            )
+            new_registry = LLMModelRegistry(registry_proxy, dal=target_dal)  # type: ignore[arg-type]
+
+            toolsets_status: List[dict[str, Any]] = [
+                {
+                    "name": t.name,
+                    "type": t.type.value if hasattr(t.type, "value") else str(t.type),
+                    "enabled": bool(t.enabled),
+                    "status": (
+                        t.status.value if hasattr(t.status, "value") else str(t.status)
+                    ),
+                    "error": t.error or "",
+                }
+                for t in prepared_toolsets
+            ]
+
+            new_registry.config = self
+            cache_key = self._executor_cache_key(SERVER_TOOLSET_TAGS, False)
+
+            with self._executor_lock:
+                self.toolsets = effective_toolsets
+                self.mcp_servers = effective_mcp
+                self.model = new_default_model
+                self._injected_models = validated_models_dict
+                self._llm_model_registry = new_registry
+                self._toolset_manager = new_manager
+                self._cached_tool_executor = new_executor
+                self._cached_executor_key = cache_key
+                self._config_version = bundle.config_version
+                self._initial_injection_complete = True
+                self._last_injected_toolsets_status = toolsets_status
+
+            return {
+                "status": "ok",
+                "config_version": bundle.config_version,
+                "models_loaded": len(new_registry.models),
+                "default_model": new_default_model,
+                "toolsets_total": len(new_executor.toolsets),
+                "toolsets_enabled": len(new_executor.enabled_toolsets),
+                "disabled_toolsets": effective_disabled,
+                "toolsets": toolsets_status,
+            }
 
     def create_toolcalling_llm(
         self,

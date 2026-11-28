@@ -53,12 +53,21 @@ logger = logging.getLogger(__name__)
 INSTANCE_PARAM_NAME = "instance"
 INSTANCE_PARAM = ToolParameter(
     description=(
-        "Name of the instance to target. Required when more than one instance is "
-        "configured (see the `*_list_instances` tool). Leave empty when a single "
-        "instance is configured."
+        "Name of the instance to target (connector resource_code). "
+        "Required when instances are configured via `config.instances` "
+        "(see the `*_list_instances` tool). Flat single-endpoint configs may omit it."
     ),
     type="string",
     required=False,
+)
+# Used when `config.instances` is present: VAIOps always requires explicit selection.
+INSTANCE_PARAM_REQUIRED = ToolParameter(
+    description=(
+        "Name of the instance to target (connector resource_code). "
+        "Required. Discover candidates with the `*_list_instances` tool."
+    ),
+    type="string",
+    required=True,
 )
 
 # Field groups inherited from the top-level globals as an atomic unit: if an
@@ -71,8 +80,8 @@ _ATOMIC_GROUPS: List[set] = [
     {"client_cert", "client_key"},
 ]
 
-# Non-secret fields surfaced by the list-instances tool when present on an instance.
-_IDENTIFYING_FIELDS = ("api_url", "url", "prometheus_url", "connection_url", "domain")
+# Safe discovery fields only — never echo connection URLs / endpoints to the model.
+_SAFE_DISCOVERY_FIELDS = ("display_name", "resource_type", "for_skill")
 
 
 def _merge_instance_config(globals_: Dict[str, Any], entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -126,10 +135,18 @@ class _RoutingTool(Tool):
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    def __init__(self, wrapper: "MultiInstanceToolset", template: Tool, add_instance_param: bool):
+    def __init__(
+        self,
+        wrapper: "MultiInstanceToolset",
+        template: Tool,
+        add_instance_param: bool,
+        require_instance: bool = False,
+    ):
         params = dict(template.parameters)
         if add_instance_param:
-            params.setdefault(INSTANCE_PARAM_NAME, INSTANCE_PARAM)
+            params[INSTANCE_PARAM_NAME] = (
+                INSTANCE_PARAM_REQUIRED if require_instance else INSTANCE_PARAM
+            )
         super().__init__(
             name=template.name,
             description=template.description,
@@ -248,6 +265,9 @@ class MultiInstanceToolset(Toolset):
         self._children: Dict[str, Toolset] = {}
         self._instance_configs: Dict[str, Dict[str, Any]] = {}
         self._offline_instances: Dict[str, str] = {}
+        # True when config used explicit `instances:` (VAIOps Bundle path).
+        # Forces required `instance` param and redacted discovery even for N=1.
+        self._explicit_instances: bool = False
 
     # Config schema/example come from the child's config classes (the wrapper's own
     # `config_classes` ClassVar stays empty). The `instances:` shape is documented;
@@ -266,7 +286,9 @@ class MultiInstanceToolset(Toolset):
 
     def prerequisites_callable(self, config: Dict[str, Any]) -> Tuple[bool, str]:
         try:
-            instances = _parse_instances(config or {})
+            config = config or {}
+            self._explicit_instances = isinstance(config.get("instances"), list)
+            instances = _parse_instances(config)
         except Exception as e:
             return False, f"Invalid {self.name} configuration: {e}"
 
@@ -320,10 +342,11 @@ class MultiInstanceToolset(Toolset):
         -> supabase -> frontend); no storage schema change. The frontend derives a
         "degraded" state when any instance is unhealthy.
         """
-        # Single-instance (flat/`default`) toolsets behave exactly like a normal
-        # single toolset — don't advertise per-instance health, so the UI shows
-        # them the old way (one row, no instance breakdown).
-        if (len(self._instance_configs) + len(self._offline_instances)) <= 1:
+        # Flat single-endpoint configs behave like a normal toolset — no instance
+        # breakdown. Explicit `instances:` (incl. N=1) always publishes meta.
+        if not self._explicit_instances and (
+            len(self._instance_configs) + len(self._offline_instances)
+        ) <= 1:
             if self.meta:
                 self.meta.pop("instances", None)
             return
@@ -331,13 +354,18 @@ class MultiInstanceToolset(Toolset):
         instances_meta: List[Dict[str, Any]] = []
         for name, flat in self._instance_configs.items():
             entry: Dict[str, Any] = {"name": name, "healthy": True, "reason": None}
-            for field in _IDENTIFYING_FIELDS:
+            for field in _SAFE_DISCOVERY_FIELDS:
                 if flat.get(field):
                     entry[field] = flat[field]
-                    break
             instances_meta.append(entry)
         for name, reason in self._offline_instances.items():
-            instances_meta.append({"name": name, "healthy": False, "reason": reason})
+            entry = {"name": name, "healthy": False, "reason": reason}
+            flat = {}  # offline may still have been in configs before failure
+            for field in _SAFE_DISCOVERY_FIELDS:
+                # best-effort: offline entries only have name/reason
+                if flat.get(field):
+                    entry[field] = flat[field]
+            instances_meta.append(entry)
 
         meta = dict(self.meta or {})
         meta["instances"] = instances_meta
@@ -394,14 +422,23 @@ class MultiInstanceToolset(Toolset):
         the LLM can still discover/target them (and get a clear offline error).
         """
         multi = (len(self._children) + len(self._offline_instances)) > 1
+        # VAIOps: explicit instances: always expose/require instance (even N=1).
+        expose_instance = self._explicit_instances or multi
+        require_instance = self._explicit_instances
         templates: Dict[str, Tool] = {}
         for child in self._children.values():
             for tool in child.tools:
                 templates.setdefault(tool.name, tool)
         tools: List[Tool] = [
-            _RoutingTool(self, tmpl, add_instance_param=multi) for tmpl in templates.values()
+            _RoutingTool(
+                self,
+                tmpl,
+                add_instance_param=expose_instance,
+                require_instance=require_instance,
+            )
+            for tmpl in templates.values()
         ]
-        if multi:
+        if expose_instance:
             tools.append(ListInstancesTool(self))
         self.tools = tools
 
@@ -430,12 +467,13 @@ class MultiInstanceToolset(Toolset):
                 f"Instance '{requested}' is offline: {self._offline_instances[requested]}"
             )
         if not requested:
-            if len(self._children) == 1:
-                name = next(iter(self._children))
-                return name, self._children[name]
-            raise ValueError(
-                f"`{INSTANCE_PARAM_NAME}` is required (configured: {configured})"
-            )
+            # Explicit instances: never silently auto-select (VAIOps V0.3).
+            if self._explicit_instances or len(self._children) != 1:
+                raise ValueError(
+                    f"`{INSTANCE_PARAM_NAME}` is required (configured: {configured})"
+                )
+            name = next(iter(self._children))
+            return name, self._children[name]
         if requested not in self._children:
             raise ValueError(
                 f"Unknown {INSTANCE_PARAM_NAME} '{requested}'. Configured: {configured}"
@@ -449,11 +487,10 @@ class MultiInstanceToolset(Toolset):
     def _instance_summaries(self) -> List[Dict[str, Any]]:
         summaries: List[Dict[str, Any]] = []
         for name, flat in self._instance_configs.items():
-            summary: Dict[str, Any] = {"name": name}
-            for field in _IDENTIFYING_FIELDS:
+            summary: Dict[str, Any] = {"name": name, "healthy": True}
+            for field in _SAFE_DISCOVERY_FIELDS:
                 if flat.get(field):
                     summary[field] = flat[field]
-                    break
             summaries.append(summary)
         return summaries
 

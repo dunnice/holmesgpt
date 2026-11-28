@@ -152,29 +152,60 @@ class TestMultiShape:
         assert "instance" in r.error
 
     def test_unknown_instance_errors(self):
+        # Explicit instances: even N=1 requires instance; unknown name fails.
         ts = _wrap({"instances": [{"name": "a", "api_url": "http://a"}]})
-        # single instance -> auto-selects, so force >1 to require the param
-        ts = _wrap(
-            {"instances": [
-                {"name": "a", "api_url": "http://a"},
-                {"name": "b", "api_url": "http://b"},
-            ]}
-        )
         r = _call(ts, {INSTANCE_PARAM_NAME: "zzz"})
         assert r.status is StructuredToolResultStatus.ERROR
         assert "Unknown" in r.error
 
-    def test_list_instances_returns_summaries(self):
+    def test_single_explicit_instance_requires_param(self):
         ts = _wrap(
-            {"instances": [
-                {"name": "a", "api_url": "http://a"},
-                {"name": "b", "api_url": "http://b"},
-            ]}
+            {
+                "instances": [
+                    {
+                        "name": "a",
+                        "api_url": "http://a",
+                        "display_name": "Alpha",
+                        "resource_type": "mysql",
+                    }
+                ]
+            }
+        )
+        assert INSTANCE_PARAM_NAME in ts.tools[0].parameters
+        assert ts.tools[0].parameters[INSTANCE_PARAM_NAME].required is True
+        missing = _call(ts, {})
+        assert missing.status is StructuredToolResultStatus.ERROR
+        assert "instance" in missing.error
+        ok = _call(ts, {INSTANCE_PARAM_NAME: "a"})
+        assert ok.status is StructuredToolResultStatus.SUCCESS
+
+    def test_list_instances_returns_safe_summaries(self):
+        ts = _wrap(
+            {
+                "instances": [
+                    {
+                        "name": "a",
+                        "api_url": "http://a",
+                        "display_name": "Alpha",
+                        "resource_type": "mysql",
+                    },
+                    {
+                        "name": "b",
+                        "api_url": "http://b",
+                        "display_name": "Beta",
+                        "resource_type": "mysql",
+                    },
+                ]
+            }
         )
         tool = next(t for t in ts.tools if isinstance(t, ListInstancesTool))
         r = tool._invoke({}, create_mock_tool_invoke_context())
-        got = {i["name"]: i.get("api_url") for i in r.data["instances"]}
-        assert got == {"a": "http://a", "b": "http://b"}
+        by_name = {i["name"]: i for i in r.data["instances"]}
+        assert by_name["a"]["display_name"] == "Alpha"
+        assert by_name["a"]["resource_type"] == "mysql"
+        assert "api_url" not in by_name["a"]
+        assert "connection_url" not in by_name["a"]
+        assert by_name["b"]["display_name"] == "Beta"
 
     def test_duplicate_names_rejected(self):
         ts = multi_instance(_FakeToolset)
@@ -193,7 +224,7 @@ class TestGlobalFallthrough:
         ts = _wrap(
             {"api_key": "GLOBAL", "instances": [{"name": "a", "api_url": "http://a"}]}
         )
-        r = _call(ts, {})  # single instance -> auto-select
+        r = _call(ts, {INSTANCE_PARAM_NAME: "a"})
         assert r.data["api_key"] == "GLOBAL"
 
     def test_auth_atomic_group_not_cross_wired(self):
@@ -206,7 +237,7 @@ class TestGlobalFallthrough:
                 ],
             }
         )
-        r = _call(ts, {})
+        r = _call(ts, {INSTANCE_PARAM_NAME: "a"})
         assert r.data["username"] == "u"
         assert r.data["api_key"] is None  # atomic group dropped the global api_key
 
@@ -289,14 +320,23 @@ class TestInstanceStampAndMeta:
 
     def test_meta_instances_published(self):
         ts = _wrap(
-            {"instances": [
-                {"name": "good", "api_url": "http://good"},
-                {"name": "bad"},
-            ]}
+            {
+                "instances": [
+                    {
+                        "name": "good",
+                        "api_url": "http://good",
+                        "display_name": "Good DB",
+                        "resource_type": "mysql",
+                    },
+                    {"name": "bad"},
+                ]
+            }
         )
         by_name = {i["name"]: i for i in ts.meta["instances"]}
         assert by_name["good"]["healthy"] is True
-        assert by_name["good"]["api_url"] == "http://good"
+        assert by_name["good"]["display_name"] == "Good DB"
+        assert by_name["good"]["resource_type"] == "mysql"
+        assert "api_url" not in by_name["good"]
         assert by_name["bad"]["healthy"] is False
         assert by_name["bad"]["reason"] == "missing api_url"
 

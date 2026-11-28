@@ -113,8 +113,8 @@ class TestServiceNowMultiInstance:
             ts = self._build(rsps)
         tool = next(t for t in ts.tools if isinstance(t, ListInstancesTool))
         result = tool._invoke({}, create_mock_tool_invoke_context())
-        got = {i["name"]: i.get("api_url") for i in result.data["instances"]}
-        assert got == {
-            "prod": "https://prod.service-now.com",
-            "dev": "https://dev.service-now.com",
-        }
+        names = {i["name"] for i in result.data["instances"]}
+        assert names == {"prod", "dev"}
+        # Discovery must not echo endpoint URLs (VAIOps V0.3 S4).
+        for item in result.data["instances"]:
+            assert "api_url" not in item

@@ -83,6 +83,30 @@ def _toolset_tool_signature(toolset: Toolset) -> frozenset[tuple[str, str]]:
     )
 
 
+def _enrich_datasource_discovery_status(toolsets: List[Toolset]) -> None:
+    """Merge MultiInstanceToolset.meta.instances into datasource_discovery connectors.
+
+    Lets `datasource_list` return engine load status (healthy / offline reason)
+    without exposing connection URLs.
+    """
+    by_name: dict[str, dict[str, Any]] = {}
+    discovery = None
+    for t in toolsets:
+        if getattr(t, "name", None) == "datasource_discovery":
+            discovery = t
+        meta = getattr(t, "meta", None) or {}
+        if not isinstance(meta, dict):
+            continue
+        for inst in meta.get("instances") or []:
+            if not isinstance(inst, dict):
+                continue
+            name = str(inst.get("name") or "").strip()
+            if name:
+                by_name[name] = inst
+    if discovery is not None and hasattr(discovery, "enrich_load_status"):
+        discovery.enrich_load_status(by_name)
+
+
 def _toolset_tools_changed(current: List[Toolset], new: List[Toolset]) -> bool:
     """Return True if the set of toolsets, or any shared toolset's tool list, changed."""
     current_by_name = {ts.name: ts for ts in current}
@@ -828,8 +852,13 @@ class Config(RobustaBaseConfig):
             )
             new_registry = LLMModelRegistry(registry_proxy, dal=target_dal)  # type: ignore[arg-type]
 
-            toolsets_status: List[dict[str, Any]] = [
-                {
+            # Enrich datasource_discovery with per-instance load status from
+            # MultiInstanceToolset.meta before snapshotting inject receipt.
+            _enrich_datasource_discovery_status(prepared_toolsets)
+
+            toolsets_status: List[dict[str, Any]] = []
+            for t in prepared_toolsets:
+                entry: dict[str, Any] = {
                     "name": t.name,
                     "type": t.type.value if hasattr(t.type, "value") else str(t.type),
                     "enabled": bool(t.enabled),
@@ -838,8 +867,11 @@ class Config(RobustaBaseConfig):
                     ),
                     "error": t.error or "",
                 }
-                for t in prepared_toolsets
-            ]
+                # Per-instance health for control-plane by_resource_code mapping.
+                meta = getattr(t, "meta", None)
+                if isinstance(meta, dict) and meta.get("instances"):
+                    entry["meta"] = {"instances": meta["instances"]}
+                toolsets_status.append(entry)
 
             new_registry.config = self
             cache_key = self._executor_cache_key(SERVER_TOOLSET_TAGS, False)

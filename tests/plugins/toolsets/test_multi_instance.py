@@ -306,6 +306,20 @@ class TestInstanceStampAndMeta:
         )
         r = _call(ts, {INSTANCE_PARAM_NAME: "b"})
         assert r.params[INSTANCE_PARAM_NAME] == "b"
+        assert isinstance(r.data, dict)
+        assert r.data[INSTANCE_PARAM_NAME] == "b"
+
+    def test_error_stamped_with_instance(self):
+        ts = _wrap(
+            {"instances": [
+                {"name": "a", "api_url": "http://a"},
+                {"name": "b"},
+            ]}
+        )
+        r = _call(ts, {INSTANCE_PARAM_NAME: "b"})
+        assert r.status.value == "error"
+        assert r.params[INSTANCE_PARAM_NAME] == "b"
+        assert r.data[INSTANCE_PARAM_NAME] == "b"
 
     def test_result_not_stamped_for_single_default(self):
         ts = _wrap({"api_url": "http://one"})

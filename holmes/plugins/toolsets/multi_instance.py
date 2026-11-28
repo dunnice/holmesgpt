@@ -184,24 +184,39 @@ class _RoutingTool(Tool):
         try:
             name, child = self._wrapper._resolve_child(requested)
         except ValueError as e:
+            err_params = dict(params)
+            err_data: Dict[str, Any] = {}
+            if requested:
+                err_params[INSTANCE_PARAM_NAME] = requested
+                err_data[INSTANCE_PARAM_NAME] = requested
             return StructuredToolResult(
-                status=StructuredToolResultStatus.ERROR, error=str(e), params=params
+                status=StructuredToolResultStatus.ERROR,
+                error=str(e),
+                data=err_data or None,
+                params=err_params,
             )
         child_tool = self._wrapper._child_tool(child, self.name)
         if child_tool is None:
+            err_params = dict(params)
+            err_params[INSTANCE_PARAM_NAME] = name
             return StructuredToolResult(
                 status=StructuredToolResultStatus.ERROR,
                 error=(
                     f"Tool '{self.name}' is not available on instance "
                     f"'{requested or 'default'}'."
                 ),
-                params=params,
+                data={INSTANCE_PARAM_NAME: name},
+                params=err_params,
             )
         result = child_tool.invoke(call_params, context)
-        # Record which instance answered so it's visible in the tool output.
-        # Only when multi-instance, so a single/`default` toolset is unchanged.
+        # Stamp connector code on params and data so results/errors attribute
+        # to the instance (VAIOps V0.3). Flat single-endpoint configs omit this.
         if self._add_instance_param:
             result.params = {**(result.params or call_params), INSTANCE_PARAM_NAME: name}
+            if isinstance(result.data, dict):
+                result.data = {**result.data, INSTANCE_PARAM_NAME: name}
+            elif result.data is None:
+                result.data = {INSTANCE_PARAM_NAME: name}
         return result
 
     def _invoke(self, params: dict, context: ToolInvokeContext) -> StructuredToolResult:
@@ -281,6 +296,7 @@ class MultiInstanceToolset(Toolset):
         self._children: Dict[str, Toolset] = {}
         self._instance_configs: Dict[str, Dict[str, Any]] = {}
         self._offline_instances: Dict[str, str] = {}
+        self._offline_instance_configs: Dict[str, Dict[str, Any]] = {}
         # True when config used explicit `instances:` (VAIOps Bundle path).
         # Forces required `instance` param and redacted discovery even for N=1.
         self._explicit_instances: bool = False
@@ -311,6 +327,7 @@ class MultiInstanceToolset(Toolset):
         self._children = {}
         self._instance_configs = {}
         self._offline_instances = {}
+        self._offline_instance_configs: Dict[str, Dict[str, Any]] = {}
         failures: List[str] = []
         successes: List[str] = []
 
@@ -327,6 +344,7 @@ class MultiInstanceToolset(Toolset):
             else:
                 reason = msg or "prerequisite check failed"
                 self._offline_instances[name] = reason
+                self._offline_instance_configs[name] = flat
                 failures.append(f"[{name}] {reason}".strip())
 
         self._build_tools()
@@ -376,9 +394,8 @@ class MultiInstanceToolset(Toolset):
             instances_meta.append(entry)
         for name, reason in self._offline_instances.items():
             entry = {"name": name, "healthy": False, "reason": reason}
-            flat = {}  # offline may still have been in configs before failure
+            flat = self._offline_instance_configs.get(name, {})
             for field in _SAFE_DISCOVERY_FIELDS:
-                # best-effort: offline entries only have name/reason
                 if flat.get(field):
                     entry[field] = flat[field]
             instances_meta.append(entry)

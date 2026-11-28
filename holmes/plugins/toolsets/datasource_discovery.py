@@ -88,16 +88,21 @@ class DatasourceListTool(Tool):
                 params=params,
             )
 
-        matched = [
-            {
+        matched = []
+        for c in connectors:
+            if str(c.get("resource_type") or "").strip().lower() != requested:
+                continue
+            entry = {
                 "name": c.get("name"),
                 "resource_type": c.get("resource_type"),
                 "display_name": c.get("display_name"),
                 "for_skill": c.get("for_skill"),
+                "healthy": c.get("healthy"),
+                "status": c.get("status") or "unknown",
             }
-            for c in connectors
-            if str(c.get("resource_type") or "").strip().lower() == requested
-        ]
+            if c.get("reason"):
+                entry["reason"] = c.get("reason")
+            matched.append(entry)
         if not matched:
             return StructuredToolResult(
                 status=StructuredToolResultStatus.SUCCESS,
@@ -171,13 +176,37 @@ class DatasourceDiscoveryToolset(Toolset):
                 "name": name,
                 "resource_type": str(raw.get("resource_type") or "").strip().lower(),
                 "display_name": str(raw.get("display_name") or "").strip(),
+                "status": str(raw.get("status") or "unknown").strip().lower()
+                or "unknown",
             }
+            if "healthy" in raw:
+                entry["healthy"] = bool(raw.get("healthy"))
             for_skill = str(raw.get("for_skill") or "").strip()
             if for_skill:
                 entry["for_skill"] = for_skill
+            reason = str(raw.get("reason") or "").strip()
+            if reason:
+                entry["reason"] = reason
             cleaned.append(entry)
         self._connectors = cleaned
         self.config = cfg
         if not cleaned:
             return True, "datasource_discovery loaded with 0 connectors"
         return True, f"datasource_discovery loaded with {len(cleaned)} connectors"
+
+    def enrich_load_status(self, by_name: Dict[str, Dict[str, Any]]) -> None:
+        """Overlay engine per-instance health onto the safe connector catalog."""
+        for entry in self._connectors:
+            name = str(entry.get("name") or "")
+            info = by_name.get(name) if by_name else None
+            if not info:
+                entry.setdefault("status", "unknown")
+                continue
+            healthy = bool(info.get("healthy", True))
+            entry["healthy"] = healthy
+            entry["status"] = "healthy" if healthy else "offline"
+            reason = str(info.get("reason") or "").strip()
+            if reason:
+                entry["reason"] = reason
+            elif "reason" in entry and healthy:
+                entry.pop("reason", None)

@@ -121,6 +121,8 @@ def load_python_toolsets(
         BashExecutorToolset(),
         multi_instance(ConfluenceToolset),
         multi_instance(MongoDBAtlasToolset),
+        # VAIOps V0.3 S1: shared mongodb_* tools routed by config.instances
+        multi_instance(MongoDBToolset),
         SkillsToolset(dal=dal, additional_search_paths=additional_search_paths),
         multi_instance(ServiceNowTablesToolset),
         multi_instance(VictoriaLogsToolset),

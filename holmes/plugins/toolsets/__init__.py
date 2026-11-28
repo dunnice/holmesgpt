@@ -25,6 +25,7 @@ from holmes.plugins.toolsets.confluence.confluence import ConfluenceToolset
 from holmes.plugins.toolsets.connectivity_check import ConnectivityCheckToolset
 from holmes.plugins.toolsets.coralogix.toolset_coralogix import CoralogixToolset
 from holmes.plugins.toolsets.database.database import DatabaseToolset
+from holmes.plugins.toolsets.datasource_discovery import DatasourceDiscoveryToolset
 from holmes.plugins.toolsets.mongodb.mongodb import MongoDBToolset
 from holmes.plugins.toolsets.datadog.toolset_datadog_general import (
     DatadogGeneralToolset,
@@ -102,6 +103,7 @@ def load_python_toolsets(
     logging.debug("loading python toolsets")
     toolsets: list[Toolset] = [
         CoreInvestigationToolset(),  # Load first for higher priority
+        DatasourceDiscoveryToolset(),  # VAIOps V0.3 S6: datasource_list
         InternetToolset(),
         ConnectivityCheckToolset(),
         RobustaToolset(dal),

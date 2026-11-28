@@ -84,6 +84,22 @@ _ATOMIC_GROUPS: List[set] = [
 _SAFE_DISCOVERY_FIELDS = ("display_name", "resource_type", "for_skill")
 
 
+def _literal_for_skill(value: Any) -> str:
+    """Render for_skill / notes as plain text; neutralize Jinja delimiters."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    # Prevent accidental template expansion if instructions are re-rendered.
+    return (
+        text.replace("{{", "{ {")
+        .replace("}}", "} }")
+        .replace("{%", "{ %")
+        .replace("%}", "% }")
+    )
+
+
 def _merge_instance_config(globals_: Dict[str, Any], entry: Dict[str, Any]) -> Dict[str, Any]:
     """Merge top-level globals into one instance entry (entry wins per key).
 
@@ -380,12 +396,20 @@ class MultiInstanceToolset(Toolset):
         taken from the template in __init__ predates that, so without this the
         system prompt renders no usage instructions for the toolset and the
         LLM has to guess request URLs.
+
+        VAIOps V0.3 S5: when `config.instances` is present, also publish a
+        literal connector catalog (code / display_name / for_skill) so Skills
+        can select instances without seeing connection URLs.
         """
         sections: List[str] = []
+        if self._explicit_instances:
+            catalog = self._connector_catalog_instructions()
+            if catalog:
+                sections.append(catalog)
         multi = (len(self._children) + len(self._offline_instances)) > 1
         for name, child in self._children.items():
             if child.llm_instructions:
-                if multi:
+                if multi or self._explicit_instances:
                     sections.append(f"### Instance `{name}`\n\n{child.llm_instructions}")
                 else:
                     sections.append(child.llm_instructions)
@@ -393,6 +417,31 @@ class MultiInstanceToolset(Toolset):
         # toolsets with static instructions are unaffected.
         if sections:
             self.llm_instructions = "\n\n".join(sections)
+
+    def _connector_catalog_instructions(self) -> str:
+        """Literal (non-Jinja) catalog of connector codes for the model."""
+        lines: List[str] = [
+            "## Available connectors",
+            "Pass `instance` as the connector code below when calling tools.",
+            "",
+        ]
+        for name, flat in self._instance_configs.items():
+            display = str(flat.get("display_name") or "").strip()
+            rtype = str(flat.get("resource_type") or "").strip()
+            for_skill = _literal_for_skill(flat.get("for_skill"))
+            head = f"- `{name}`"
+            if display:
+                head += f" — {display}"
+            if rtype:
+                head += f" ({rtype})"
+            lines.append(head)
+            if for_skill:
+                lines.append(f"  - for_skill: {for_skill}")
+        for name, reason in self._offline_instances.items():
+            lines.append(f"- `{name}` (offline: {_literal_for_skill(reason)})")
+        if len(lines) <= 3:
+            return ""
+        return "\n".join(lines)
 
     def _forward_overrides(self, child: Toolset) -> None:
         """Propagate toolset-level overrides so the child enforces them too."""

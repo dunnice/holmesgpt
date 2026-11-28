@@ -126,7 +126,8 @@ def load_python_toolsets(
         SkillsToolset(dal=dal, additional_search_paths=additional_search_paths),
         multi_instance(ServiceNowTablesToolset),
         multi_instance(VictoriaLogsToolset),
-        DatabaseToolset(),
+        # VAIOps V0.3 S2: shared database_sql_* tools routed by config.instances
+        multi_instance(DatabaseToolset),
         multi_instance(ElasticsearchDataToolset),
         multi_instance(ElasticsearchClusterToolset),
     ]

@@ -19,6 +19,8 @@ notification arrives. The callbacks MUST be thread-safe and non-blocking
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
 import os
 import ssl
@@ -27,7 +29,6 @@ import time
 import urllib.parse
 from typing import Any, Callable, Dict, Optional, TYPE_CHECKING
 
-import jwt
 import realtime._async.client as rt_client
 from realtime._async.channel import ChannelStates
 from realtime._async.client import AsyncRealtimeClient
@@ -60,8 +61,16 @@ _AUTH_REFRESH_LEEWAY_SECONDS = 300
 
 
 def _expires_within(token: str, seconds: float) -> bool:
-    # Signature is irrelevant; exp is our own claim.
-    exp = jwt.decode(token, options={"verify_signature": False})["exp"]
+    # Read exp from the payload only to trigger proactive sign_in() before expiry;
+    # the Realtime server verifies the JWT signature when set_auth() sends it.
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise ValueError("Invalid JWT format")
+    payload_b64 = parts[1]
+    payload_bytes = base64.urlsafe_b64decode(
+        payload_b64 + "=" * (-len(payload_b64) % 4)
+    )
+    exp = json.loads(payload_bytes)["exp"]
     return exp - time.time() <= seconds
 
 

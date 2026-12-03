@@ -1,9 +1,8 @@
 import base64
 import os
+import tempfile
 
 import certifi
-
-CUSTOM_CERTIFICATE_PATH = "/tmp/custom_ca.pem"
 
 
 def append_custom_certificate(custom_ca: str) -> None:
@@ -17,13 +16,20 @@ def create_temporary_certificate(custom_ca: str) -> None:
     with open(certifi.where(), "rb") as base_cert:
         base_cert_content = base_cert.read()
 
-    with open(CUSTOM_CERTIFICATE_PATH, "wb") as outfile:
-        outfile.write(base_cert_content)
-        outfile.write(base64.b64decode(custom_ca))
+    custom_ca_bytes = base64.b64decode(custom_ca)
 
-    os.environ["REQUESTS_CA_BUNDLE"] = CUSTOM_CERTIFICATE_PATH
-    os.environ["WEBSOCKET_CLIENT_CA_BUNDLE"] = CUSTOM_CERTIFICATE_PATH
-    certifi.where = lambda: CUSTOM_CERTIFICATE_PATH
+    # Create a private temporary file (0600, unique name) rather than a fixed /tmp path.
+    # delete=False is needed so CA env vars and certifi.where() keep working.
+    with tempfile.NamedTemporaryFile(
+        mode="wb", prefix="custom_ca_", suffix=".pem", delete=False
+    ) as outfile:
+        outfile.write(base_cert_content)
+        outfile.write(custom_ca_bytes)
+        cert_path = outfile.name
+
+    os.environ["REQUESTS_CA_BUNDLE"] = cert_path
+    os.environ["WEBSOCKET_CLIENT_CA_BUNDLE"] = cert_path
+    certifi.where = lambda: cert_path
 
 
 def add_custom_certificate(custom_ca: str) -> bool:

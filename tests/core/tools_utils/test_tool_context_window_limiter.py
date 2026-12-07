@@ -270,6 +270,8 @@ class TestPreventOverlyBigToolResponse:
             assert "2000/1000 tokens" in error_msg
             assert "Try to repeat the query" in error_msg
             assert "narrow down the result" in error_msg
+            assert "Inline head preview" in error_msg
+            assert "Some successful output data" in error_msg
 
     def test_spill_to_disk_with_images(self, mock_llm, tmp_path):
         """When result exceeds limit and has images, images are saved to disk."""

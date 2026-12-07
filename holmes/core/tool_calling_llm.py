@@ -6,12 +6,13 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Type, Union
+from typing import Any, Callable, Dict, Generator, List, Optional, Type, Union
 
 # Named logger for user-facing display messages (tool progress, AI messages, etc.)
 # In interactive mode this logger is silenced; the CLI renders from stream events instead.
 display_logger = logging.getLogger("holmes.display.tool_calling_llm")
 
+import litellm
 import sentry_sdk
 from openai import APIError, BadRequestError
 from openai.types.chat.chat_completion_message_tool_call import (
@@ -126,12 +127,191 @@ def _extract_text_from_content(content: Any) -> str:
     return ""
 
 
+_RE_CLOSED_THINK = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
+_RE_OPEN_THINK = re.compile(r"<think\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
+_ACTION_INTENT_FENCE = "```json:action_intent"
+_LENGTH_TRUNCATION_NOTICE = (
+    "\n\n> ⚠️ **提示**：单次生成达到模型输出长度上限，以上结论已截断，您可以继续追问获取后续详情。"
+)
+
+
 def _extract_chat_answer(content: Any) -> str:
     text = _extract_text_from_content(content).strip()
+    if not text:
+        return ""
+    text = _RE_CLOSED_THINK.sub("", text).strip()
     end = text.lower().rfind("</think>")
     if end >= 0:
-        return text[end + len("</think>"):].strip()
-    return "" if text.lower().startswith("<think>") else text
+        text = text[end + len("</think>"):].strip()
+    text = _RE_OPEN_THINK.sub("", text).strip()
+    return text
+
+
+def _holdback_prefix_len(text: str, markers: tuple[str, ...]) -> int:
+    """Return length of the longest suffix of `text` that is a strict prefix of any marker."""
+    lower = text.lower()
+    max_hold = 0
+    for marker in markers:
+        m_lower = marker.lower()
+        upper = min(len(lower), len(m_lower) - 1)
+        for k in range(upper, 0, -1):
+            if lower.endswith(m_lower[:k]):
+                if k > max_hold:
+                    max_hold = k
+                break
+    return max_hold
+
+
+class _ThinkingStreamFilter:
+    """Separates streamed reasoning (<think>...</think> or reasoning_content) from answer tokens,
+    and suppresses trailing ```json:action_intent fences from flashing raw JSON in live chat bubbles."""
+
+    def __init__(self) -> None:
+        self._state = "detect"  # detect | in_think | answer | suppress_tail
+        self._buf = ""
+        self._thought_buf = ""
+        self.all_reasoning = ""
+        self.emitted_thought = False
+        self.emitted_token = False
+
+    def feed_reasoning(self, text: str) -> List[StreamMessage]:
+        if not text:
+            return []
+        self.all_reasoning += text
+        self._thought_buf += text
+        out: List[StreamMessage] = []
+        while "\n" in self._thought_buf or len(self._thought_buf) >= 160:
+            if "\n" in self._thought_buf:
+                line, self._thought_buf = self._thought_buf.split("\n", 1)
+            else:
+                line, self._thought_buf = self._thought_buf[:160], self._thought_buf[160:]
+            cleaned = line.strip()
+            if cleaned:
+                self.emitted_thought = True
+                out.append(StreamMessage(event=StreamEvents.THOUGHT, data={"content": cleaned}))
+        return out
+
+    def _flush_thought_buf(self) -> List[StreamMessage]:
+        cleaned = self._thought_buf.strip()
+        self._thought_buf = ""
+        if cleaned:
+            self.emitted_thought = True
+            return [StreamMessage(event=StreamEvents.THOUGHT, data={"content": cleaned})]
+        return []
+
+    def feed_content(self, text: str, allow_tokens: bool = True) -> List[StreamMessage]:
+        if not text or self._state == "suppress_tail":
+            return []
+        self._buf += text
+        out: List[StreamMessage] = []
+
+        while self._buf:
+            if self._state == "detect":
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    return out
+                low = stripped.lower()
+                if "<think>".startswith(low) or (low.startswith("<think") and ">" not in low and len(low) < 32):
+                    return out
+                if low.startswith("<think>") or low.startswith("<think "):
+                    gt = stripped.find(">")
+                    if gt < 0:
+                        return out
+                    self._buf = stripped[gt + 1:]
+                    self._state = "in_think"
+                    continue
+                self._state = "answer"
+                continue
+
+            if self._state == "in_think":
+                low = self._buf.lower()
+                end = low.find("</think>")
+                if end >= 0:
+                    out.extend(self.feed_reasoning(self._buf[:end]))
+                    out.extend(self._flush_thought_buf())
+                    self._buf = self._buf[end + len("</think>"):].lstrip("\r\n ")
+                    self._state = "answer"
+                    continue
+                hold = _holdback_prefix_len(self._buf, ("</think>",))
+                safe = self._buf[:-hold] if hold else self._buf
+                self._buf = self._buf[-hold:] if hold else ""
+                if safe:
+                    out.extend(self.feed_reasoning(safe))
+                return out
+
+            if self._state == "answer":
+                low = self._buf.lower()
+                think_pos = low.find("<think>")
+                fence_pos = low.find(_ACTION_INTENT_FENCE)
+                cut_positions = [p for p in (think_pos, fence_pos) if p >= 0]
+                if cut_positions:
+                    cut = min(cut_positions)
+                    before = self._buf[:cut]
+                    if before and allow_tokens:
+                        self.emitted_token = True
+                        out.append(StreamMessage(event=StreamEvents.TOKEN, data={"content": before}))
+                    if cut == fence_pos:
+                        self._buf = ""
+                        self._state = "suppress_tail"
+                        return out
+                    self._buf = self._buf[cut + len("<think>"):]
+                    self._state = "in_think"
+                    continue
+
+                hold = _holdback_prefix_len(self._buf, ("<think>", _ACTION_INTENT_FENCE))
+                safe = self._buf[:-hold] if hold else self._buf
+                self._buf = self._buf[-hold:] if hold else ""
+                if safe and allow_tokens:
+                    self.emitted_token = True
+                    out.append(StreamMessage(event=StreamEvents.TOKEN, data={"content": safe}))
+                return out
+
+        return out
+
+    def flush(self, allow_tokens: bool = True) -> List[StreamMessage]:
+        out: List[StreamMessage] = []
+        if self._state == "in_think" and self._buf:
+            out.extend(self.feed_reasoning(self._buf))
+            self._buf = ""
+        out.extend(self._flush_thought_buf())
+        if self._state in ("detect", "answer") and self._buf:
+            low = self._buf.lower()
+            if not low.lstrip().startswith("<think") and not low.startswith(_ACTION_INTENT_FENCE):
+                if allow_tokens:
+                    self.emitted_token = True
+                    out.append(StreamMessage(event=StreamEvents.TOKEN, data={"content": self._buf}))
+            self._buf = ""
+        return out
+
+
+def _with_step_convergence_hint(
+    messages: list[dict], step: int, max_steps: int, has_prior_tools: bool
+) -> list[dict]:
+    """Attach a transient convergence reminder in the final 3 steps without mutating stored messages."""
+    if not messages or not has_prior_tools or max_steps < 6 or step < max_steps - 2:
+        return messages
+    remaining = max_steps - step
+    if remaining <= 0:
+        hint = (
+            "\n\n[系统收敛提醒：已达到单轮工具调用步数上限，本步不再提供工具。"
+            "请立即基于以上已获取的全部证据，用提问者语言直接给出结构化最终排查结论、已确认事实与待排查建议，严禁返回空响应。]"
+        )
+    else:
+        hint = (
+            f"\n\n[系统收敛提醒：当前剩余工具调用预算仅剩 {remaining} 步。"
+            "若现有证据已足以定位根因或明确缺失条件，请停止低收益盲目试探并直接输出最终排查结论；仅在缺少最后关键证据时才继续调用工具。]"
+        )
+    copied = list(messages)
+    last = dict(copied[-1])
+    if isinstance(last.get("content"), str):
+        last["content"] = last["content"] + hint
+        copied[-1] = last
+        return copied
+    first = dict(copied[0])
+    if first.get("role") == "system" and isinstance(first.get("content"), str):
+        first["content"] = first["content"] + hint
+        copied[0] = first
+    return copied
 
 
 def _merge_choices(response: Any) -> None:
@@ -1165,6 +1345,80 @@ class ToolCallingLLM:
         metadata["costs"] = stats.model_dump()
         return build_stream_event_token_count(metadata=metadata)
 
+    def _complete_llm_step(
+        self,
+        parsed_messages: list[dict],
+        tools: Optional[list] = None,
+        tool_choice: Optional[Union[str, dict]] = None,
+        response_format: Optional[Union[dict, Type[BaseModel]]] = None,
+        stream_tokens: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Generator[StreamMessage, None, tuple[Any, bool, bool]]:
+        """Run one LLM completion (optionally streaming THOUGHT/TOKEN deltas) and return
+        (full_ModelResponse, emitted_thought, emitted_token)."""
+        raw_resp = self.llm.completion(
+            messages=parsed_messages,  # type: ignore
+            tools=tools,
+            tool_choice=tool_choice,
+            response_format=response_format,
+            temperature=TEMPERATURE,
+            stream=bool(stream_tokens),
+            drop_params=True,
+        )
+        # Non-streaming path (or unit-test mock returning ModelResponse directly)
+        if not stream_tokens or hasattr(raw_resp, "choices"):
+            _merge_choices(raw_resp)
+            return raw_resp, False, False
+
+        stream_filter = _ThinkingStreamFilter()
+        chunks: list[Any] = []
+        saw_tool_call_delta = False
+
+        for chunk in raw_resp:
+            if cancel_event and cancel_event.is_set():
+                raise LLMInterruptedError()
+            chunks.append(chunk)
+            choices = getattr(chunk, "choices", None)
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            if delta is None:
+                continue
+            if getattr(delta, "tool_calls", None):
+                saw_tool_call_delta = True
+
+            delta_reasoning = getattr(delta, "reasoning_content", None)
+            if isinstance(delta_reasoning, str) and delta_reasoning:
+                for ev in stream_filter.feed_reasoning(delta_reasoning):
+                    yield ev
+
+            delta_content = getattr(delta, "content", None)
+            if isinstance(delta_content, str) and delta_content:
+                for ev in stream_filter.feed_content(delta_content, allow_tokens=not saw_tool_call_delta):
+                    yield ev
+
+        for ev in stream_filter.flush(allow_tokens=not saw_tool_call_delta):
+            yield ev
+
+        full_response = (
+            litellm.stream_chunk_builder(chunks=chunks, messages=parsed_messages)  # type: ignore
+            if chunks
+            else None
+        )
+        if full_response is None:
+            full_response = litellm.ModelResponse(
+                choices=[{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]
+            )
+        _merge_choices(full_response)
+        if stream_filter.all_reasoning and getattr(full_response, "choices", None):
+            msg_obj = full_response.choices[0].message  # type: ignore
+            if not getattr(msg_obj, "reasoning_content", None):
+                try:
+                    setattr(msg_obj, "reasoning_content", stream_filter.all_reasoning)
+                except Exception:
+                    pass
+        return full_response, stream_filter.emitted_thought, stream_filter.emitted_token
+
     def call_stream(
         self,
         response_format: Optional[Union[dict, Type[BaseModel]]] = None,
@@ -1178,10 +1432,11 @@ class ToolCallingLLM:
         tool_number_offset: int = 0,
         iteration_offset: int = 0,
         recover_empty_answer: bool = False,
+        stream_tokens: bool = False,
     ):
         """
-        This function DOES NOT call llm.completion(stream=true).
-        This function streams holmes one iteration at a time instead of waiting for all iterations to complete.
+        Streams Holmes agent iterations, and when `stream_tokens=True`, streams incremental
+        `thought` and `token` SSE events within each LLM completion step.
 
         Frontend tools: Frontend tools are registered as FrontendPauseTool instances
         in the ToolExecutor (via clone_with_extra_tools). When the LLM calls one,
@@ -1303,19 +1558,22 @@ class ToolCallingLLM:
             # The span is activated in context so httpx calls during completion()
             # (e.g. LiteLLM HTTP calls) become children of this gen_ai.chat span.
             summary_attempted = False
+            streamed_thought = False
+            streamed_token = False
             with trace_span.start_span(name="gen_ai.chat") as llm_span:
               try:
                 _llm_call_start = time.time()
-                full_response = self.llm.completion(
-                    messages=parse_messages_tags(messages),  # type: ignore
+                step_messages = _with_step_convergence_hint(
+                    messages, step=i, max_steps=max_steps, has_prior_tools=bool(all_tool_calls)
+                )
+                full_response, streamed_thought, streamed_token = yield from self._complete_llm_step(
+                    parsed_messages=parse_messages_tags(step_messages),  # type: ignore
                     tools=tools,
                     tool_choice=tool_choice,
                     response_format=response_format,
-                    temperature=TEMPERATURE,
-                    stream=False,
-                    drop_params=True,
+                    stream_tokens=stream_tokens and response_format is None,
+                    cancel_event=cancel_event,
                 )
-                _merge_choices(full_response)
 
                 # Accumulate cost information for this iteration
                 response_stats = RequestStats.from_response(full_response)
@@ -1333,8 +1591,13 @@ class ToolCallingLLM:
                     # to summarize the same evidence, with no tools available.
                     summary_attempted = True
                     metadata["summary_attempted"] = True
-                    full_response = self.llm.completion(
-                        messages=parse_messages_tags([
+                    if stream_tokens:
+                        yield StreamMessage(
+                            event=StreamEvents.THOUGHT,
+                            data={"content": "已完成取证，正在汇总最终排查结论…"},
+                        )
+                    full_response, rec_thought, rec_token = yield from self._complete_llm_step(
+                        parsed_messages=parse_messages_tags([
                             *messages,
                             {"role": "user", "content": (
                                 "请用提问者的语言，直接给出本轮排查的最终文字结论。"
@@ -1343,11 +1606,11 @@ class ToolCallingLLM:
                             )},
                         ]),  # type: ignore
                         tools=None,
-                        temperature=TEMPERATURE,
-                        stream=False,
-                        drop_params=True,
+                        stream_tokens=stream_tokens and response_format is None,
+                        cancel_event=cancel_event,
                     )
-                    _merge_choices(full_response)
+                    streamed_thought = streamed_thought or rec_thought
+                    streamed_token = streamed_token or rec_token
                     response_stats += RequestStats.from_response(full_response)
                 if response_stats.total_tokens > 0:
                     cost_logger.debug(
@@ -1467,7 +1730,13 @@ class ToolCallingLLM:
                 if finish_reason == "content_filter" or getattr(response_message, "refusal", None):
                     detail = ("CONTENT_FILTERED", "模型未能提供可展示的结论。")
                 elif finish_reason == "length":
-                    detail = ("INCOMPLETE_FINAL_ANSWER", "模型达到输出上限，未生成完整结论。")
+                    if answer:
+                        metadata["truncated_by_length"] = True
+                        if not answer.endswith(_LENGTH_TRUNCATION_NOTICE):
+                            answer = f"{answer}{_LENGTH_TRUNCATION_NOTICE}"
+                        detail = None
+                    else:
+                        detail = ("INCOMPLETE_FINAL_ANSWER", "模型达到输出上限，未生成完整结论。")
                 elif not answer or tools_to_call:
                     detail = ("NO_FINAL_ANSWER", "本轮未生成文本结论，可重新发送问题。")
                 else:
@@ -1515,8 +1784,8 @@ class ToolCallingLLM:
                 )
                 return
 
-            reasoning = getattr(response_message, "reasoning_content", None)
-            message = response_message.content
+            reasoning = None if streamed_thought else getattr(response_message, "reasoning_content", None)
+            message = None if streamed_token else response_message.content
             if reasoning or message:
                 yield StreamMessage(
                     event=StreamEvents.AI_MESSAGE,

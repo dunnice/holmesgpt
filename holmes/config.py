@@ -19,6 +19,7 @@ from pydantic import (
     SecretStr,
 )
 
+from holmes.common.env_vars import DEFAULT_MAX_STEPS
 from holmes.core.init_event import EventCallback, StatusEvent, StatusEventKind
 from holmes.core.llm import DefaultLLM, LLMModelRegistry
 from holmes.core.tools import SERVER_TOOLSET_TAGS, PrerequisiteCacheMode, Toolset, ToolsetTag
@@ -135,7 +136,7 @@ class Config(RobustaBaseConfig):
     api_base: Optional[str] = None
     api_version: Optional[str] = None
     fast_model: Optional[str] = None
-    max_steps: int = 100
+    max_steps: int = DEFAULT_MAX_STEPS
     cluster_name: Optional[str] = None
 
     alertmanager_url: Optional[str] = None

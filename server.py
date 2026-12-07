@@ -793,6 +793,7 @@ def chat(chat_request: ChatRequest, http_request: Request):
                     response_format=chat_request.response_format,
                     request_context=request_context,
                     trace_span=trace_span,
+                    recover_empty_answer=chat_request.response_format is None,
                 ),
                 recorder_state,
             )

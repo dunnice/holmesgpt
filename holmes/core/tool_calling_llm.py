@@ -117,13 +117,21 @@ def _extract_text_from_content(content: Any) -> str:
         return content
 
     if isinstance(content, list):
-        # Tool messages have a single text item (created by format_tool_result_data,
-        # possibly wrapped in array by cache_control). Return the first text item.
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                return item.get("text", "")
+        return "\n".join(
+            item["text"]
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+        )
 
     return ""
+
+
+def _extract_chat_answer(content: Any) -> str:
+    text = _extract_text_from_content(content).strip()
+    end = text.lower().rfind("</think>")
+    if end >= 0:
+        return text[end + len("</think>"):].strip()
+    return "" if text.lower().startswith("<think>") else text
 
 
 def _merge_choices(response: Any) -> None:
@@ -1169,6 +1177,7 @@ class ToolCallingLLM:
         cancel_event: Optional[threading.Event] = None,
         tool_number_offset: int = 0,
         iteration_offset: int = 0,
+        recover_empty_answer: bool = False,
     ):
         """
         This function DOES NOT call llm.completion(stream=true).
@@ -1293,6 +1302,7 @@ class ToolCallingLLM:
             # Create a child gen_ai.chat span for each LLM call iteration.
             # The span is activated in context so httpx calls during completion()
             # (e.g. LiteLLM HTTP calls) become children of this gen_ai.chat span.
+            summary_attempted = False
             with trace_span.start_span(name="gen_ai.chat") as llm_span:
               try:
                 _llm_call_start = time.time()
@@ -1309,6 +1319,36 @@ class ToolCallingLLM:
 
                 # Accumulate cost information for this iteration
                 response_stats = RequestStats.from_response(full_response)
+                choice = full_response.choices[0]  # type: ignore
+                if (
+                    recover_empty_answer
+                    and all_tool_calls
+                    and not getattr(choice.message, "tool_calls", None)
+                    and not getattr(choice.message, "refusal", None)
+                    and choice.finish_reason in (None, "stop")
+                    and not (cancel_event and cancel_event.is_set())
+                    and not _extract_chat_answer(choice.message.content)
+                ):
+                    # The tool loop is already finished. Give the model one opportunity
+                    # to summarize the same evidence, with no tools available.
+                    summary_attempted = True
+                    metadata["summary_attempted"] = True
+                    full_response = self.llm.completion(
+                        messages=parse_messages_tags([
+                            *messages,
+                            {"role": "user", "content": (
+                                "请用提问者的语言，直接给出本轮排查的最终文字结论。"
+                                "只依据已经取得的证据，说明发现和待确认事项。"
+                                "若证据不足，请说明已检查的内容和缺少的证据。"
+                            )},
+                        ]),  # type: ignore
+                        tools=None,
+                        temperature=TEMPERATURE,
+                        stream=False,
+                        drop_params=True,
+                    )
+                    _merge_choices(full_response)
+                    response_stats += RequestStats.from_response(full_response)
                 if response_stats.total_tokens > 0:
                     cost_logger.debug(
                         f"LLM iteration cost: ${response_stats.total_cost:.6f} | "
@@ -1419,6 +1459,32 @@ class ToolCallingLLM:
             )
 
             tools_to_call = getattr(response_message, "tool_calls", None)
+            if recover_empty_answer and (summary_attempted or not tools_to_call):
+                finish_reason = full_response.choices[0].finish_reason  # type: ignore
+                if isinstance(finish_reason, str):
+                    metadata["finish_reason"] = finish_reason
+                answer = _extract_chat_answer(response_message.content)
+                if finish_reason == "content_filter" or getattr(response_message, "refusal", None):
+                    detail = ("CONTENT_FILTERED", "模型未能提供可展示的结论。")
+                elif finish_reason == "length":
+                    detail = ("INCOMPLETE_FINAL_ANSWER", "模型达到输出上限，未生成完整结论。")
+                elif not answer or tools_to_call:
+                    detail = ("NO_FINAL_ANSWER", "本轮未生成文本结论，可重新发送问题。")
+                else:
+                    detail = None
+                if detail:
+                    yield StreamMessage(event=StreamEvents.ERROR, data={
+                        "code": detail[0],
+                        "error_code": 1,
+                        "msg": detail[1],
+                        "success": False,
+                        "metadata": metadata,
+                        "num_llm_calls": i + int(summary_attempted),
+                        "costs": stats.model_dump(),
+                    })
+                    return
+                response_message.content = answer
+                messages[-1]["content"] = answer
             if not tools_to_call:
                 # Capture the final iteration's finish_reason for usage tracking
                 # (HolmesUsageEvents.finish_reason). Earlier iterations always end
@@ -1442,7 +1508,7 @@ class ToolCallingLLM:
                         "messages": messages,
                         "metadata": metadata,
                         "tool_calls": all_tool_calls,
-                        "num_llm_calls": i,
+                        "num_llm_calls": i + int(summary_attempted),
                         "prompt": json.dumps(messages, indent=2),
                         "costs": stats.model_dump(),
                     },

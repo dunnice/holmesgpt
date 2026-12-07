@@ -15,16 +15,19 @@ from unittest.mock import MagicMock, patch
 import httpx
 import openai
 import pytest
+from litellm import ModelResponse
 from litellm.exceptions import AuthenticationError, BadRequestError
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 
 from holmes.core.llm import LLM, ContextWindowUsage
 from holmes.core.llm_usage import RequestStats
+from holmes.core.models import FrontendToolResult
 from holmes.core.tool_calling_llm import RelayRefusal, ToolCallingLLM
 from holmes.core.tools_utils.tool_executor import ToolExecutor
 from holmes.core.truncation.input_context_window_limiter import (
     ContextWindowLimiterOutput,
 )
+from holmes.utils.stream import StreamEvents
 
 LIMIT_PATCH = "holmes.core.tool_calling_llm.compact_if_necessary"
 
@@ -128,6 +131,57 @@ def make_ai(mock_llm):
 
 def _ask(ai):
     return ai.call([{"role": "user", "content": "what is wrong?"}])
+
+
+@pytest.mark.parametrize(
+    "initial,finish_reason,summary,expected_event,expected_code",
+    [
+        (None, "stop", "The test probe passed.", StreamEvents.ANSWER_END, None),
+        ("<think>working notes</think>", "stop", "Recovered answer", StreamEvents.ANSWER_END, None),
+        (None, "stop", "  ", StreamEvents.ERROR, "NO_FINAL_ANSWER"),
+        (None, "length", None, StreamEvents.ERROR, "INCOMPLETE_FINAL_ANSWER"),
+        (None, "content_filter", None, StreamEvents.ERROR, "CONTENT_FILTERED"),
+    ],
+)
+@patch(LIMIT_PATCH, side_effect=_passthrough_limiter)
+def test_empty_answer_after_tools_uses_at_most_one_summary(
+    _mock_limit, make_ai, mock_llm, initial, finish_reason, summary, expected_event, expected_code
+):
+    def model_response(content, reason):
+        return ModelResponse(choices=[{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": reason,
+        }])
+
+    responses = [model_response(initial, finish_reason)]
+    if summary is not None:
+        responses.append(model_response(summary, "stop"))
+    mock_llm.completion.side_effect = responses
+
+    messages = [
+        {"role": "user", "content": "Check the test service."},
+        {"role": "assistant", "tool_calls": [{
+            "id": "call-1", "type": "function", "pending_frontend": True,
+            "function": {"name": "probe", "arguments": "{}"},
+        }]},
+    ]
+    stream = list(make_ai().call_stream(
+        msgs=messages,
+        frontend_tool_results=[FrontendToolResult(tool_call_id="call-1", tool_name="probe", result="The probe passed.")],
+        recover_empty_answer=True,
+    ))
+
+    assert sum(event.event == StreamEvents.TOOL_RESULT for event in stream) == 1
+    assert stream[-1].event == expected_event
+    assert stream[-1].data.get("code") == expected_code
+    if expected_event == StreamEvents.ANSWER_END:
+        assert stream[-1].data["content"] == summary
+    assert mock_llm.completion.call_count == (2 if summary is not None else 1)
+    if summary is not None:
+        request = mock_llm.completion.call_args.kwargs
+        assert request["tools"] is None
+        assert any(message["role"] == "tool" and message["content"] == "The probe passed." for message in request["messages"])
 
 
 def test_litellm_maps_refusals_by_body_type_not_by_status():

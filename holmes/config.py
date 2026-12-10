@@ -462,6 +462,14 @@ class Config(RobustaBaseConfig):
         requests and users, so per-user skills must never be baked into it. SkillsFetcher
         resolves them at invoke time instead.
         """
+        # When runtime bundle (or config) disables the local "skills" toolset (Plan A:
+        # admin-service serves all skills via MCP skill_fetch), skip local skill catalog
+        # scanning and prompt injection so Holmes never advertises the disabled fetch_skill tool.
+        if isinstance(self.toolsets, dict):
+            skills_entry = self.toolsets.get("skills")
+            if isinstance(skills_entry, dict) and skills_entry.get("enabled") is False:
+                return None
+
         # `self.dal` is a lazily-constructing property, so no truthiness guard: the
         # not-configured case is handled inside get_skill_hierarchy_config, which is
         # TTL-cached and so adds no round trip per turn.

@@ -210,6 +210,10 @@ class ChatRequestBaseModel(BaseModel):
         description="Results from frontend-executed tools, sent to resume a paused stream.",
     )
     additional_system_prompt: Optional[str] = None
+    disable_tools: bool = Field(
+        default=False,
+        description="Skip toolset loading/injection and the default investigation system prompt for pure LLM generation.",
+    )
     trace_span: Optional[Any] = (
         None  # Optional span for tracing and heartbeat callbacks
     )

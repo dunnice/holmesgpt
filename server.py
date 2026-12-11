@@ -627,26 +627,52 @@ def _stream_with_trace_cleanup(storage, stream_generator, req_info, trace_span):
         storage.__exit__(None, None, None)
 
 
+def _build_toolless_chat_messages(
+    ask: str,
+    conversation_history: Optional[list[dict]],
+    additional_system_prompt: Optional[str],
+) -> list[dict]:
+    """Build minimal LLM messages for disable_tools=True pure generation requests."""
+    messages: list[dict] = []
+    system_prompt = (additional_system_prompt or "").strip()
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    if conversation_history:
+        for item in conversation_history:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip().lower()
+            if role == "system" and system_prompt:
+                continue
+            if role in ("system", "user", "assistant"):
+                messages.append(item)
+    ask_text = (ask or "").strip()
+    if ask_text:
+        messages.append({"role": "user", "content": ask_text})
+    return messages
+
+
 @app.post("/api/chat")
 def chat(chat_request: ChatRequest, http_request: Request):
     try:
         # Log incoming request details
         has_images = bool(chat_request.images)
         has_structured_output = bool(chat_request.response_format)
+        disable_tools = bool(chat_request.disable_tools)
         req_info = f"/api/chat request: ask={chat_request.ask}"
         logging.info(
             f"Received: {req_info}, model={chat_request.model}, "
             f"images={has_images}, structured_output={has_structured_output}, "
-            f"streaming={chat_request.stream}"
+            f"streaming={chat_request.stream}, disable_tools={disable_tools}"
         )
 
         open_experiment_from_request(http_request)
 
         # End user's id, so their personal skills are included for this request only.
-        skills = config.get_skill_catalog(user_id=chat_request.user_id)
+        skills = [] if disable_tools else config.get_skill_catalog(user_id=chat_request.user_id)
 
         prompt_component_overrides = None
-        if chat_request.behavior_controls:
+        if not disable_tools and chat_request.behavior_controls:
             logging.info(
                 f"Applying behavior_controls: {chat_request.behavior_controls}"
             )
@@ -658,7 +684,7 @@ def chat(chat_request: ChatRequest, http_request: Request):
                     logging.warning(f"Unknown behavior_controls key '{k}', ignoring")
 
         follow_up_actions = []
-        if not already_answered(chat_request.conversation_history):
+        if not disable_tools and not already_answered(chat_request.conversation_history):
             follow_up_actions = [
                 FollowUpAction(
                     id="logs",
@@ -705,9 +731,10 @@ def chat(chat_request: ChatRequest, http_request: Request):
             model=chat_request.model,
             tracer=server_tracer,
             tool_results_dir=tool_results_dir,
+            disable_tools=disable_tools,
         )
 
-        global_instructions = dal.get_global_instructions_for_account()
+        global_instructions = None if disable_tools else dal.get_global_instructions_for_account()
 
         # A follow-up may carry only tool_decisions / frontend_tool_results
         # (no new user question). In that case, resume from the existing
@@ -719,7 +746,13 @@ def chat(chat_request: ChatRequest, http_request: Request):
             and chat_request.conversation_history
             and (chat_request.tool_decisions or chat_request.frontend_tool_results)
         )
-        if resume_only:
+        if disable_tools:
+            messages = _build_toolless_chat_messages(
+                ask=chat_request.ask,
+                conversation_history=chat_request.conversation_history,
+                additional_system_prompt=chat_request.additional_system_prompt,
+            )
+        elif resume_only:
             messages = list(chat_request.conversation_history)
         else:
             messages = build_chat_messages(
@@ -741,9 +774,12 @@ def chat(chat_request: ChatRequest, http_request: Request):
             )
 
         try:
-            request_ai, has_pause_tools = inject_frontend_tools(
-                ai, chat_request.frontend_tools
-            )
+            if disable_tools:
+                request_ai, has_pause_tools = ai, False
+            else:
+                request_ai, has_pause_tools = inject_frontend_tools(
+                    ai, chat_request.frontend_tools
+                )
         except FrontendToolCollisionError as e:
             # Storage was opened above; the streaming/non-streaming branches
             # below own its cleanup, but early validation failures bypass them.

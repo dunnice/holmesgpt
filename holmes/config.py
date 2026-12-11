@@ -920,6 +920,7 @@ class Config(RobustaBaseConfig):
         tracer=None,
         tool_results_dir: Optional[Path] = None,
         on_event: EventCallback = None,
+        disable_tools: bool = False,
     ) -> "ToolCallingLLM":
         """
         Create a ToolCallingLLM with explicit behavioral controls.
@@ -964,6 +965,13 @@ class Config(RobustaBaseConfig):
 
         # Create LLM first so model info appears during toolset loading
         llm = self._get_llm(model_key=model, tracer=tracer, on_event=on_event)
+        if disable_tools:
+            return ToolCallingLLM(
+                ToolExecutor([]),
+                1,
+                llm,
+                tool_results_dir=tool_results_dir,
+            )
         tool_executor = self.create_tool_executor(
             dal=dal,
             toolset_tag_filter=toolset_tag_filter,

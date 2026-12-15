@@ -1409,6 +1409,15 @@ class ToolCallingLLM:
             full_response = litellm.ModelResponse(
                 choices=[{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]
             )
+        if not getattr(full_response, "usage", None):
+            for chunk in reversed(chunks):
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage:
+                    try:
+                        setattr(full_response, "usage", chunk_usage)
+                    except Exception:
+                        pass
+                    break
         _merge_choices(full_response)
         if stream_filter.all_reasoning and getattr(full_response, "choices", None):
             msg_obj = full_response.choices[0].message  # type: ignore

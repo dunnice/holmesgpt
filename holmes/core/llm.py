@@ -818,6 +818,12 @@ class DefaultLLM(LLM):
                 }
             ]
 
+        stream_kwargs: Dict[str, Any] = {}
+        if stream and "stream_options" not in self.args:
+            # OpenAI-compatible streaming APIs omit usage chunks unless explicitly requested.
+            # drop_params=True ensures providers that do not accept stream_options ignore it safely.
+            stream_kwargs["stream_options"] = {"include_usage": True}
+
         result = litellm_to_use.completion(
             model=litellm_model_name,
             api_key=self.api_key,
@@ -829,6 +835,7 @@ class DefaultLLM(LLM):
             allowed_openai_params=allowed_openai_params,
             stream=stream,
             timeout=LLM_REQUEST_TIMEOUT,
+            **stream_kwargs,
             **azure_ad_kwargs,
             **tools_args,
             **self.args,

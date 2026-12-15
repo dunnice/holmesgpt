@@ -516,3 +516,61 @@ def test_call_stream_streams_thought_and_tokens_end_to_end(
     assert tokens == "最终结论：服务运行正常。"
     assert events[-1].event == StreamEvents.ANSWER_END
     assert events[-1].data["content"] == "最终结论：服务运行正常。"
+
+
+@patch(LIMIT_PATCH, side_effect=_passthrough_limiter)
+def test_call_stream_preserves_usage_from_final_stream_chunk(
+    _mock_limit, make_ai, mock_llm
+):
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
+
+    chunks = [
+        ModelResponseStream(
+            id="chatcmpl-stream-u1",
+            model="gpt-4o",
+            choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="一切正常"), finish_reason=None)],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-stream-u1",
+            model="gpt-4o",
+            choices=[StreamingChoices(index=0, delta=Delta(role="assistant"), finish_reason="stop")],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-stream-u1",
+            model="gpt-4o",
+            choices=[],
+            usage=Usage(prompt_tokens=120, completion_tokens=35, total_tokens=155),
+        ),
+    ]
+    mock_llm.completion.return_value = iter(chunks)
+
+    events = list(
+        make_ai().call_stream(
+            msgs=[{"role": "user", "content": "检查服务状态"}],
+            recover_empty_answer=True,
+            stream_tokens=True,
+        )
+    )
+
+    token_events = [e for e in events if e.event == StreamEvents.TOKEN_COUNT]
+    assert token_events, "expected TOKEN_COUNT event"
+    usage = token_events[-1].data.get("metadata", {}).get("usage", {})
+    assert usage.get("prompt_tokens") == 120
+    assert usage.get("completion_tokens") == 35
+    assert usage.get("total_tokens") == 155
+
+
+def test_default_llm_completion_stream_requests_include_usage():
+    from holmes.core.llm import DefaultLLM
+
+    llm = DefaultLLM(model="openai/gpt-4o", api_key="test-key")
+    with patch("holmes.core.llm.litellm.completion") as mock_comp:
+        mock_comp.return_value = ModelResponse(
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+        )
+        llm.completion(messages=[{"role": "user", "content": "hi"}], stream=True)
+        assert mock_comp.call_args.kwargs.get("stream_options") == {"include_usage": True}
+
+        mock_comp.reset_mock()
+        llm.completion(messages=[{"role": "user", "content": "hi"}], stream=False)
+        assert "stream_options" not in mock_comp.call_args.kwargs

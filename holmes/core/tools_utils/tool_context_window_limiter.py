@@ -19,6 +19,7 @@ from holmes.utils import sentry_helper
 
 
 ERROR_INLINE_PREVIEW_CHARS = 500
+INLINE_FALLBACK_PREVIEW_CHARS = 8000
 
 
 def get_pct_token_count(percent_of_total_context_window: float, llm: LLM) -> int:
@@ -129,14 +130,30 @@ def spill_oversized_tool_result(
             + (f" with {len(image_paths)} image(s)" if image_paths else "")
         )
     else:
-        tool_call_result.result.status = StructuredToolResultStatus.ERROR
-        tool_call_result.result.data = None
-        tool_call_result.result.images = None
-        tool_call_result.result.error = (
+        raw_text, _ = tool_call_result.result.stringify_data(compact=False)
+        if is_error and tool_call_result.result.error:
+            raw_text = f"{tool_call_result.result.error}\n{raw_text}"
+        boilerplate = (
             f"{size_info}\n"
             f"Try to repeat the query but proactively narrow down the result "
             f"so that the tool answer fits within the allowed number of tokens."
         )
+        max_chars = int(max(0, max_tokens_allowed * 2))
+        cap = (
+            ERROR_INLINE_PREVIEW_CHARS
+            if is_error
+            else min(INLINE_FALLBACK_PREVIEW_CHARS, max(0, max_chars - len(boilerplate) - 96))
+        )
+        preview = raw_text[:cap].strip() if cap > 0 and raw_text else ""
+        if preview:
+            boilerplate += (
+                f"\n\nInline head preview (truncated to {len(preview)}/{len(raw_text)} chars — "
+                f"use this preview if sufficient to conclude, otherwise narrow query filters/pagination):\n{preview}"
+            )
+        tool_call_result.result.status = StructuredToolResultStatus.ERROR
+        tool_call_result.result.data = None
+        tool_call_result.result.images = None
+        tool_call_result.result.error = boilerplate
         # Only report to Sentry when data is dropped (filesystem storage unavailable/failed)
         sentry_helper.capture_toolcall_contains_too_many_tokens(
             tool_call_result, messages_token, max_tokens_allowed

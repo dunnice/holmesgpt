@@ -998,6 +998,12 @@ class DefaultLLM(LLM):
                 }
             ]
 
+        stream_kwargs: Dict[str, Any] = {}
+        if stream and "stream_options" not in self.args:
+            # OpenAI-compatible streaming APIs omit usage chunks unless explicitly requested.
+            # drop_params=True ensures providers that do not accept stream_options ignore it safely.
+            stream_kwargs["stream_options"] = {"include_usage": True}
+
         def call_provider() -> Any:
             azure_ad_kwargs: Dict[str, Any] = {}
             if use_azure_ad_token:
@@ -1016,6 +1022,7 @@ class DefaultLLM(LLM):
                 allowed_openai_params=allowed_openai_params,
                 stream=stream,
                 timeout=LLM_REQUEST_TIMEOUT,
+                **stream_kwargs,
                 **azure_ad_kwargs,
                 **tools_args,
                 **self.args,
@@ -1070,6 +1077,15 @@ class LLMModelRegistry:
         return self._robusta_ai_disabled
 
     def _init_models(self):
+        injected_models = getattr(self.config, "_injected_models", None)
+        if isinstance(injected_models, dict):
+            self._llms = {
+                name: ModelEntry.model_validate(params)
+                for name, params in injected_models.items()
+            }
+            self._register_pricing_for_loaded_models()
+            return
+
         # Precedence for the model list file:
         # 1. MODEL_LIST_FILE_LOCATION (env var, or its server default when the
         #    file exists -- covers Helm deployments mounting /etc/holmes/...)

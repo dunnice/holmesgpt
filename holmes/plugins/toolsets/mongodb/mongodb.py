@@ -290,11 +290,29 @@ class MongoDBToolset(Toolset):
                             f"Only read-only aggregation stages are permitted."
                         )
 
+        # V0.3 S7: push max_rows as a trailing $limit (N+1) so MongoDB stops
+        # producing rows early; client consumes at most N+1 for truncated.
+        max_docs = self.mongodb_config.max_rows
+        bounded_pipeline = list(pipeline) + [{"$limit": max_docs + 1}]
+
         db = self._get_database(database)
         coll = db[collection]
-        results = list(coll.aggregate(pipeline))
+        cursor = coll.aggregate(
+            bounded_pipeline,
+            maxTimeMS=self.mongodb_config.timeout_seconds * 1000,
+        )
+        results: List[Any] = []
+        try:
+            for doc in cursor:
+                results.append(doc)
+                if len(results) >= max_docs + 1:
+                    break
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
 
-        max_docs = self.mongodb_config.max_rows
         truncated = len(results) > max_docs
         if truncated:
             results = results[:max_docs]

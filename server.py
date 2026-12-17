@@ -9,6 +9,7 @@ if add_custom_certificate(ADDITIONAL_CERTIFICATE):
 
 # DO NOT ADD ANY IMPORTS OR CODE ABOVE THIS LINE
 # IMPORTING ABOVE MIGHT INITIALIZE AN HTTPS CLIENT THAT DOESN'T TRUST THE CUSTOM CERTIFICATE
+import hmac
 import json
 import logging
 import ssl
@@ -88,6 +89,7 @@ from holmes.utils.log import (
     suppress_noisy_third_party_logs,
 )
 from holmes.admin.admin_api import init_admin_app
+from holmes.admin.remote_config import AdminConfigClient, is_admin_service_config_source
 from holmes.checks.checks_api import init_checks_app
 from holmes.core.tools_utils.filesystem_result_storage import tool_result_storage
 from holmes.core.tools_utils.frontend_tools import (
@@ -442,13 +444,49 @@ def stop_conversation_runtime():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
-    # stop() blocks on Supabase writes and thread joins; keep it off the event loop.
-    await run_in_threadpool(stop_conversation_runtime)
+    admin_config_client: Optional[AdminConfigClient] = None
+    if is_admin_service_config_source():
+        admin_config_client = AdminConfigClient()
+        await run_in_threadpool(admin_config_client.fetch_and_apply_once, config, dal)
+        admin_config_client.start_background_sync(config, dal)
+    try:
+        yield
+    finally:
+        if admin_config_client is not None:
+            await run_in_threadpool(admin_config_client.stop)
+        # stop() blocks on Supabase writes and thread joins; keep it off the event loop.
+        await run_in_threadpool(stop_conversation_runtime)
 
 
 app = FastAPI(lifespan=lifespan)
 _SERVER_START_TIME = time.time()
+
+_INTERNAL_GATEWAY_EXEMPT_PATHS = frozenset({"/healthz", "/readyz"})
+
+
+@app.middleware("http")
+async def internal_gateway_token_auth(request: Request, call_next):
+    """Require X-VAIOps-Internal-Token when INTERNAL_GATEWAY_TOKEN is configured."""
+    expected_token = os.environ.get("INTERNAL_GATEWAY_TOKEN", "").strip()
+    if not expected_token:
+        return await call_next(request)
+
+    raw_path = request.scope.get("path", "")
+    if raw_path in _INTERNAL_GATEWAY_EXEMPT_PATHS or request.method == "OPTIONS":
+        return await call_next(request)
+
+    provided_token = request.headers.get("X-VAIOps-Internal-Token", "")
+    if not provided_token or not hmac.compare_digest(provided_token, expected_token):
+        logging.warning(
+            "Rejected unauthorized internal gateway request: %s %s",
+            request.method,
+            raw_path,
+        )
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Invalid or missing X-VAIOps-Internal-Token"},
+        )
+    return await call_next(request)
 
 HOLMES_API_KEY = os.environ.get("HOLMES_API_KEY", "").strip()
 
@@ -496,10 +534,15 @@ if LOG_PERFORMANCE:
 
 
 init_checks_app(app, config)
-if os.environ.get("ENABLE_ADMIN_API", "false").lower() == "true":
+if (
+    os.environ.get("ENABLE_ADMIN_API", "false").lower() == "true"
+    or is_admin_service_config_source()
+):
     init_admin_app(app, config, dal)
 else:
-    logging.info("Admin API is disabled (set ENABLE_ADMIN_API=true to enable)")
+    logging.info(
+        "Admin API is disabled (set ENABLE_ADMIN_API=true or HOLMES_CONFIG_SOURCE=admin_service to enable)"
+    )
 
 
 @app.post("/api/oauth/callback")
@@ -574,26 +617,52 @@ def _stream_with_trace_cleanup(storage, stream_generator, req_info, trace_span):
         storage.__exit__(None, None, None)
 
 
+def _build_toolless_chat_messages(
+    ask: str,
+    conversation_history: Optional[list[dict]],
+    additional_system_prompt: Optional[str],
+) -> list[dict]:
+    """Build minimal LLM messages for disable_tools=True pure generation requests."""
+    messages: list[dict] = []
+    system_prompt = (additional_system_prompt or "").strip()
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    if conversation_history:
+        for item in conversation_history:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip().lower()
+            if role == "system" and system_prompt:
+                continue
+            if role in ("system", "user", "assistant"):
+                messages.append(item)
+    ask_text = (ask or "").strip()
+    if ask_text:
+        messages.append({"role": "user", "content": ask_text})
+    return messages
+
+
 @app.post("/api/chat")
 def chat(chat_request: ChatRequest, http_request: Request):
     try:
         # Log incoming request details
         has_images = bool(chat_request.images)
         has_structured_output = bool(chat_request.response_format)
+        disable_tools = bool(chat_request.disable_tools)
         req_info = f"/api/chat request: ask={chat_request.ask}"
         logging.info(
             f"Received: {req_info}, model={chat_request.model}, "
             f"images={has_images}, structured_output={has_structured_output}, "
-            f"streaming={chat_request.stream}"
+            f"streaming={chat_request.stream}, disable_tools={disable_tools}"
         )
 
         open_experiment_from_request(http_request)
 
         # End user's id, so their personal skills are included for this request only.
-        skills = config.get_skill_catalog(user_id=chat_request.user_id)
+        skills = [] if disable_tools else config.get_skill_catalog(user_id=chat_request.user_id)
 
         prompt_component_overrides = None
-        if chat_request.behavior_controls:
+        if not disable_tools and chat_request.behavior_controls:
             logging.info(
                 f"Applying behavior_controls: {chat_request.behavior_controls}"
             )
@@ -604,6 +673,28 @@ def chat(chat_request: ChatRequest, http_request: Request):
                 except ValueError:
                     logging.warning(f"Unknown behavior_controls key '{k}', ignoring")
 
+        follow_up_actions = []
+        if not disable_tools and not already_answered(chat_request.conversation_history):
+            follow_up_actions = [
+                FollowUpAction(
+                    id="logs",
+                    action_label="Logs",
+                    prompt="Show me the relevant logs",
+                    pre_action_notification_text="Fetching relevant logs...",
+                ),
+                FollowUpAction(
+                    id="graphs",
+                    action_label="Graphs",
+                    prompt="Show me the relevant graphs. Use prometheus and make sure you embed the results with `<< >>` to display a graph",
+                    pre_action_notification_text="Drawing some graphs...",
+                ),
+                FollowUpAction(
+                    id="articles",
+                    action_label="Articles",
+                    prompt="List the relevant runbooks and links used. Write a short summary for each",
+                    pre_action_notification_text="Looking up and summarizing runbooks and links...",
+                ),
+            ]
         request_context = extract_passthrough_headers(http_request)
         if chat_request.user_id:
             request_context.setdefault("headers", {})
@@ -631,9 +722,10 @@ def chat(chat_request: ChatRequest, http_request: Request):
             model=chat_request.model,
             tracer=server_tracer,
             tool_results_dir=tool_results_dir,
+            disable_tools=disable_tools,
         )
 
-        global_instructions = dal.get_global_instructions_for_account()
+        global_instructions = None if disable_tools else dal.get_global_instructions_for_account()
 
         # A follow-up may carry only tool_decisions / frontend_tool_results
         # (no new user question). In that case, resume from the existing
@@ -645,7 +737,13 @@ def chat(chat_request: ChatRequest, http_request: Request):
             and chat_request.conversation_history
             and (chat_request.tool_decisions or chat_request.frontend_tool_results)
         )
-        if resume_only:
+        if disable_tools:
+            messages = _build_toolless_chat_messages(
+                ask=chat_request.ask,
+                conversation_history=chat_request.conversation_history,
+                additional_system_prompt=chat_request.additional_system_prompt,
+            )
+        elif resume_only:
             messages = list(chat_request.conversation_history)
         else:
             messages = build_chat_messages(
@@ -667,9 +765,12 @@ def chat(chat_request: ChatRequest, http_request: Request):
             )
 
         try:
-            request_ai, has_pause_tools = inject_frontend_tools(
-                ai, chat_request.frontend_tools
-            )
+            if disable_tools:
+                request_ai, has_pause_tools = ai, False
+            else:
+                request_ai, has_pause_tools = inject_frontend_tools(
+                    ai, chat_request.frontend_tools
+                )
         except FrontendToolCollisionError as e:
             # Storage was opened above; the streaming/non-streaming branches
             # below own its cleanup, but early validation failures bypass them.
@@ -719,6 +820,8 @@ def chat(chat_request: ChatRequest, http_request: Request):
                     response_format=chat_request.response_format,
                     request_context=request_context,
                     trace_span=trace_span,
+                    recover_empty_answer=chat_request.response_format is None,
+                    stream_tokens=True,
                 ),
                 recorder_state,
             )
@@ -953,8 +1056,29 @@ async def health_check():
 @app.get("/readyz")
 def readiness_check():
     try:
+        if is_admin_service_config_source():
+            if not config.initial_injection_complete:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Initial config injection not complete",
+                )
+            models_list = config.get_models_list()
+            if not models_list:
+                raise HTTPException(status_code=503, detail="No models ready")
+            return {
+                "status": "ready",
+                "config_version": config.injected_config_version,
+                "models": models_list,
+            }
+
         models_list = config.get_models_list()
-        return {"status": "ready", "models": models_list}
+        return {
+            "status": "ready",
+            "config_version": config.injected_config_version,
+            "models": models_list,
+        }
+    except HTTPException:
+        raise
     except Exception as e:
         logging.error(f"Readiness check failed: {e}", exc_info=True)
         raise HTTPException(status_code=503, detail="Service not ready")

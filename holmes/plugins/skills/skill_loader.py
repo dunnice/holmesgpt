@@ -3,7 +3,7 @@ import os
 import re
 from enum import Enum
 from pathlib import Path
-from typing import List, Optional, Sequence, TYPE_CHECKING, Union
+from typing import Dict, List, Optional, Sequence, TYPE_CHECKING, Union
 
 import yaml
 from pydantic import BaseModel
@@ -67,6 +67,12 @@ class Skill(BaseModel):
     # GroupedIssues.aggregation_key values this skill is scoped to. Empty means all alerts,
     # as `clusters = null` means all clusters. Filesystem skills never set it.
     alerts: List[str] = []
+    # Optional Agent Skills standard frontmatter metadata & sibling reference/asset paths.
+    license: Optional[str] = None
+    compatibility: Optional[str] = None
+    metadata: Dict[str, str] = {}
+    allowed_tools: List[str] = []
+    references: List[str] = []
 
     def applies_to_alert(self, alert_name: Optional[str]) -> bool:
         """Whether this skill may run for the given alert.
@@ -127,6 +133,53 @@ def normalize_skill_name(name: str) -> str:
     return re.sub(r"[\s_]+", "-", name.strip().lower())
 
 
+def _parse_allowed_tools(raw_tools: object) -> List[str]:
+    if not raw_tools:
+        return []
+    items: List[str] = []
+    if isinstance(raw_tools, str):
+        items = [t.strip() for t in raw_tools.replace(",", " ").split() if t.strip()]
+    elif isinstance(raw_tools, list):
+        items = [str(t).strip() for t in raw_tools if str(t).strip()]
+    seen: set[str] = set()
+    out: List[str] = []
+    for item in items:
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def _parse_metadata_map(raw_meta: object) -> Dict[str, str]:
+    if not isinstance(raw_meta, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for k, v in raw_meta.items():
+        ks = str(k).strip()
+        vs = "" if v is None else str(v).strip()
+        if ks and vs:
+            out[ks] = vs
+    return out
+
+
+def _discover_reference_paths(skill_dir: Path) -> List[str]:
+    """List non-script relative paths under references/ and assets/."""
+    found: List[str] = []
+    for sub in ("references", "assets"):
+        sub_dir = skill_dir / sub
+        if not sub_dir.is_dir():
+            continue
+        for root, dirs, files in os.walk(sub_dir):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for fname in sorted(files):
+                if fname.startswith("."):
+                    continue
+                rel = (Path(root) / fname).relative_to(skill_dir).as_posix()
+                found.append(rel)
+    return sorted(found)
+
+
 def parse_skill_file(path: Path, source: SkillSource = SkillSource.USER) -> Skill:
     """Parse a SKILL.md file with YAML frontmatter + markdown body.
 
@@ -137,7 +190,7 @@ def parse_skill_file(path: Path, source: SkillSource = SkillSource.USER) -> Skil
         ---
         Markdown content here...
     """
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8").lstrip("\ufeff")
 
     # Split frontmatter from content
     if text.startswith("---"):
@@ -165,12 +218,25 @@ def parse_skill_file(path: Path, source: SkillSource = SkillSource.USER) -> Skil
             f"SKILL.md file {path} is missing required 'description' field in frontmatter"
         )
 
+    license_val = frontmatter.get("license")
+    compat_val = frontmatter.get("compatibility")
+    allowed_tools = _parse_allowed_tools(
+        frontmatter.get("allowed-tools") or frontmatter.get("allowed_tools")
+    )
+    metadata = _parse_metadata_map(frontmatter.get("metadata"))
+    references = _discover_reference_paths(path.parent)
+
     return Skill(
         name=name,
-        description=description,
+        description=str(description).strip(),
         content=content,
         source=source,
         source_path=str(path),
+        license=str(license_val).strip() if license_val else None,
+        compatibility=str(compat_val).strip() if compat_val else None,
+        metadata=metadata,
+        allowed_tools=allowed_tools,
+        references=references,
     )
 
 

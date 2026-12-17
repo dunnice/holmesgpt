@@ -1,5 +1,6 @@
 .DS_STORE
 tmp/
+_workspace/
 config.yaml
 checks.yaml
 .claude/skills/dev-skills/

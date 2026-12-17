@@ -15,16 +15,19 @@ from unittest.mock import MagicMock, patch
 import httpx
 import openai
 import pytest
+from litellm import ModelResponse
 from litellm.exceptions import AuthenticationError, BadRequestError
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 
 from holmes.core.llm import LLM, ContextWindowUsage
 from holmes.core.llm_usage import RequestStats
+from holmes.core.models import FrontendToolResult
 from holmes.core.tool_calling_llm import RelayRefusal, ToolCallingLLM
 from holmes.core.tools_utils.tool_executor import ToolExecutor
 from holmes.core.truncation.input_context_window_limiter import (
     ContextWindowLimiterOutput,
 )
+from holmes.utils.stream import StreamEvents
 
 LIMIT_PATCH = "holmes.core.tool_calling_llm.compact_if_necessary"
 
@@ -128,6 +131,57 @@ def make_ai(mock_llm):
 
 def _ask(ai):
     return ai.call([{"role": "user", "content": "what is wrong?"}])
+
+
+@pytest.mark.parametrize(
+    "initial,finish_reason,summary,expected_event,expected_code",
+    [
+        (None, "stop", "The test probe passed.", StreamEvents.ANSWER_END, None),
+        ("<think>working notes</think>", "stop", "Recovered answer", StreamEvents.ANSWER_END, None),
+        (None, "stop", "  ", StreamEvents.ERROR, "NO_FINAL_ANSWER"),
+        (None, "length", None, StreamEvents.ERROR, "INCOMPLETE_FINAL_ANSWER"),
+        (None, "content_filter", None, StreamEvents.ERROR, "CONTENT_FILTERED"),
+    ],
+)
+@patch(LIMIT_PATCH, side_effect=_passthrough_limiter)
+def test_empty_answer_after_tools_uses_at_most_one_summary(
+    _mock_limit, make_ai, mock_llm, initial, finish_reason, summary, expected_event, expected_code
+):
+    def model_response(content, reason):
+        return ModelResponse(choices=[{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": reason,
+        }])
+
+    responses = [model_response(initial, finish_reason)]
+    if summary is not None:
+        responses.append(model_response(summary, "stop"))
+    mock_llm.completion.side_effect = responses
+
+    messages = [
+        {"role": "user", "content": "Check the test service."},
+        {"role": "assistant", "tool_calls": [{
+            "id": "call-1", "type": "function", "pending_frontend": True,
+            "function": {"name": "probe", "arguments": "{}"},
+        }]},
+    ]
+    stream = list(make_ai().call_stream(
+        msgs=messages,
+        frontend_tool_results=[FrontendToolResult(tool_call_id="call-1", tool_name="probe", result="The probe passed.")],
+        recover_empty_answer=True,
+    ))
+
+    assert sum(event.event == StreamEvents.TOOL_RESULT for event in stream) == 1
+    assert stream[-1].event == expected_event
+    assert stream[-1].data.get("code") == expected_code
+    if expected_event == StreamEvents.ANSWER_END:
+        assert stream[-1].data["content"] == summary
+    assert mock_llm.completion.call_count == (2 if summary is not None else 1)
+    if summary is not None:
+        request = mock_llm.completion.call_args.kwargs
+        assert request["tools"] is None
+        assert any(message["role"] == "tool" and message["content"] == "The probe passed." for message in request["messages"])
 
 
 def test_litellm_maps_refusals_by_body_type_not_by_status():
@@ -360,3 +414,163 @@ def test_the_azure_bad_request_message_still_wins_on_a_400(
         _ask(make_ai())
 
     assert "Model version 1106 and higher required" in str(excinfo.value)
+
+
+@patch(LIMIT_PATCH, side_effect=_passthrough_limiter)
+def test_length_finish_reason_preserves_non_empty_answer_with_notice(
+    _mock_limit, make_ai, mock_llm
+):
+    mock_llm.completion.return_value = ModelResponse(
+        choices=[
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "<think>internal notes</think>根因定位：数据库连接池满导致请求排队。",
+                },
+                "finish_reason": "length",
+            }
+        ]
+    )
+
+    events = list(
+        make_ai().call_stream(
+            msgs=[{"role": "user", "content": "排查数据库超时"}],
+            recover_empty_answer=True,
+        )
+    )
+
+    assert events[-1].event == StreamEvents.ANSWER_END
+    assert "根因定位：数据库连接池满导致请求排队。" in events[-1].data["content"]
+    assert "单次生成达到模型输出长度上限" in events[-1].data["content"]
+    assert events[-1].data["metadata"].get("truncated_by_length") is True
+
+
+def test_thinking_stream_filter_separates_thought_and_suppresses_action_intent():
+    from holmes.core.tool_calling_llm import _ThinkingStreamFilter, _with_step_convergence_hint
+
+    f = _ThinkingStreamFilter()
+    emitted = []
+    for chunk in [
+        "<th",
+        "ink>第一步检查连接池\n第二步核对慢查询</th",
+        "ink>\n最终结论：连接池耗尽",
+        "，建议扩容。```json:action_",
+        'intent\n{"connector_code":"itsm"}\n```',
+    ]:
+        emitted.extend(f.feed_content(chunk))
+    emitted.extend(f.flush())
+
+    thoughts = [e.data["content"] for e in emitted if e.event == StreamEvents.THOUGHT]
+    tokens = "".join(e.data["content"] for e in emitted if e.event == StreamEvents.TOKEN)
+
+    assert thoughts == ["第一步检查连接池", "第二步核对慢查询"]
+    assert tokens == "最终结论：连接池耗尽，建议扩容。"
+    assert "action_intent" not in tokens
+
+    orig = [
+        {"role": "system", "content": "sys"},
+        {"role": "tool", "content": "evidence"},
+    ]
+    hinted = _with_step_convergence_hint(orig, step=8, max_steps=10, has_prior_tools=True)
+    assert "系统收敛提醒" in hinted[-1]["content"]
+    assert "系统收敛提醒" not in orig[-1]["content"]
+
+
+@patch(LIMIT_PATCH, side_effect=_passthrough_limiter)
+def test_call_stream_streams_thought_and_tokens_end_to_end(
+    _mock_limit, make_ai, mock_llm
+):
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    def _chunk(content=None, reasoning=None, finish_reason=None):
+        delta = Delta(role="assistant", content=content)
+        if reasoning is not None:
+            setattr(delta, "reasoning_content", reasoning)
+        return ModelResponseStream(
+            id="chatcmpl-stream-1",
+            model="gpt-4o",
+            choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+        )
+
+    mock_llm.completion.return_value = iter(
+        [
+            _chunk(reasoning="先核对指标\n"),
+            _chunk(content="最终结论："),
+            _chunk(content="服务运行正常。"),
+            _chunk(finish_reason="stop"),
+        ]
+    )
+
+    events = list(
+        make_ai().call_stream(
+            msgs=[{"role": "user", "content": "检查服务状态"}],
+            recover_empty_answer=True,
+            stream_tokens=True,
+        )
+    )
+
+    thoughts = [e.data["content"] for e in events if e.event == StreamEvents.THOUGHT]
+    tokens = "".join(e.data["content"] for e in events if e.event == StreamEvents.TOKEN)
+    assert thoughts == ["先核对指标"]
+    assert tokens == "最终结论：服务运行正常。"
+    assert events[-1].event == StreamEvents.ANSWER_END
+    assert events[-1].data["content"] == "最终结论：服务运行正常。"
+
+
+@patch(LIMIT_PATCH, side_effect=_passthrough_limiter)
+def test_call_stream_preserves_usage_from_final_stream_chunk(
+    _mock_limit, make_ai, mock_llm
+):
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
+
+    chunks = [
+        ModelResponseStream(
+            id="chatcmpl-stream-u1",
+            model="gpt-4o",
+            choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="一切正常"), finish_reason=None)],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-stream-u1",
+            model="gpt-4o",
+            choices=[StreamingChoices(index=0, delta=Delta(role="assistant"), finish_reason="stop")],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-stream-u1",
+            model="gpt-4o",
+            choices=[],
+            usage=Usage(prompt_tokens=120, completion_tokens=35, total_tokens=155),
+        ),
+    ]
+    mock_llm.completion.return_value = iter(chunks)
+
+    events = list(
+        make_ai().call_stream(
+            msgs=[{"role": "user", "content": "检查服务状态"}],
+            recover_empty_answer=True,
+            stream_tokens=True,
+        )
+    )
+
+    token_events = [e for e in events if e.event == StreamEvents.TOKEN_COUNT]
+    assert token_events, "expected TOKEN_COUNT event"
+    usage = token_events[-1].data.get("metadata", {}).get("usage", {})
+    assert usage.get("prompt_tokens") == 120
+    assert usage.get("completion_tokens") == 35
+    assert usage.get("total_tokens") == 155
+
+
+def test_default_llm_completion_stream_requests_include_usage():
+    from holmes.core.llm import DefaultLLM
+
+    llm = DefaultLLM(model="openai/gpt-4o", api_key="test-key")
+    with patch("holmes.core.llm.litellm.completion") as mock_comp:
+        mock_comp.return_value = ModelResponse(
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+        )
+        llm.completion(messages=[{"role": "user", "content": "hi"}], stream=True)
+        assert mock_comp.call_args.kwargs.get("stream_options") == {"include_usage": True}
+
+        mock_comp.reset_mock()
+        llm.completion(messages=[{"role": "user", "content": "hi"}], stream=False)
+        assert "stream_options" not in mock_comp.call_args.kwargs

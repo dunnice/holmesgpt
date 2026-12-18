@@ -1385,15 +1385,16 @@ class ToolCallingLLM:
     ) -> Generator[StreamMessage, None, tuple[Any, bool, bool]]:
         """Run one LLM completion (optionally streaming THOUGHT/TOKEN deltas) and return
         (full_ModelResponse, emitted_thought, emitted_token)."""
-        raw_resp = self.llm.completion(
-            messages=parsed_messages,  # type: ignore
-            tools=tools,
-            tool_choice=tool_choice,
-            response_format=response_format,
-            temperature=TEMPERATURE,
-            stream=bool(stream_tokens),
-            drop_params=True,
-        )
+        with rate_limit_retry_scope(cancel_event=cancel_event):
+            raw_resp = self.llm.completion(
+                messages=parsed_messages,  # type: ignore
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+                temperature=TEMPERATURE,
+                stream=bool(stream_tokens),
+                drop_params=True,
+            )
         # Non-streaming path (or unit-test mock returning ModelResponse directly)
         if not stream_tokens or hasattr(raw_resp, "choices"):
             _merge_choices(raw_resp)
@@ -1497,6 +1498,8 @@ class ToolCallingLLM:
                 cancel_event=cancel_event,
                 tool_number_offset=tool_number_offset,
                 iteration_offset=iteration_offset,
+                recover_empty_answer=recover_empty_answer,
+                stream_tokens=stream_tokens,
             )
         except Exception as e:
             # `stats` dies with the raise and the usage recorder only sees the
@@ -1521,6 +1524,8 @@ class ToolCallingLLM:
         cancel_event: Optional[threading.Event] = None,
         tool_number_offset: int = 0,
         iteration_offset: int = 0,
+        recover_empty_answer: bool = False,
+        stream_tokens: bool = False,
     ):
         if trace_span is None:
             trace_span = DummySpan()
@@ -1646,16 +1651,14 @@ class ToolCallingLLM:
                 step_messages = _with_step_convergence_hint(
                     messages, step=i, max_steps=max_steps, has_prior_tools=bool(all_tool_calls)
                 )
-                with rate_limit_retry_scope(cancel_event=cancel_event):
-                    full_response, streamed_thought, streamed_token = yield from self._complete_llm_step(
-                        parsed_messages=parse_messages_tags(step_messages),  # type: ignore
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        response_format=response_format,
-                        stream_tokens=stream_tokens and response_format is None,
-                        cancel_event=cancel_event,
-                    )
-                _merge_choices(full_response)
+                full_response, streamed_thought, streamed_token = yield from self._complete_llm_step(
+                    parsed_messages=parse_messages_tags(step_messages),  # type: ignore
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                    stream_tokens=stream_tokens and response_format is None,
+                    cancel_event=cancel_event,
+                )
 
                 # Accumulate cost information for this iteration
                 response_stats = RequestStats.from_response(full_response)

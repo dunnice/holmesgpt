@@ -574,3 +574,51 @@ def test_default_llm_completion_stream_requests_include_usage():
         mock_comp.reset_mock()
         llm.completion(messages=[{"role": "user", "content": "hi"}], stream=False)
         assert "stream_options" not in mock_comp.call_args.kwargs
+
+
+@patch(LIMIT_PATCH, side_effect=_passthrough_limiter)
+def test_call_stream_token_streaming_safe_across_contextvars_contexts(
+    _mock_limit, make_ai, mock_llm
+):
+    """Starlette StreamingResponse steps sync generators across threadpool contexts."""
+    import contextvars
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    def _chunk(content=None, finish_reason=None):
+        return ModelResponseStream(
+            id="chatcmpl-ctx-1",
+            model="gpt-4o",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(role="assistant", content=content),
+                    finish_reason=finish_reason,
+                )
+            ],
+        )
+
+    mock_llm.completion.return_value = iter(
+        [
+            _chunk(content="第一段"),
+            _chunk(content="第二段"),
+            _chunk(finish_reason="stop"),
+        ]
+    )
+
+    gen = make_ai().call_stream(
+        msgs=[{"role": "user", "content": "自动拟单"}],
+        recover_empty_answer=True,
+        stream_tokens=True,
+    )
+    events = []
+    while True:
+        ctx = contextvars.copy_context()
+        try:
+            events.append(ctx.run(next, gen))
+        except StopIteration:
+            break
+
+    tokens = "".join(e.data["content"] for e in events if e.event == StreamEvents.TOKEN)
+    assert tokens == "第一段第二段"
+    assert events[-1].event == StreamEvents.ANSWER_END
+    assert events[-1].data["content"] == "第一段第二段"

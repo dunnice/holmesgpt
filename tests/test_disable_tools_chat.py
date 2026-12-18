@@ -92,7 +92,7 @@ def test_api_chat_disable_tools_skips_investigation_prompt_and_tools():
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["analysis"] == '{"name":"测试技能"}'
-    assert body["follow_up_actions"] == []
+    assert "follow_up_actions" not in body
     mock_create.assert_called_once()
     assert mock_create.call_args.kwargs.get("disable_tools") is True
     mock_skills.assert_not_called()
